@@ -26,6 +26,31 @@ import type {
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { AccountService } from '../account/account.service.js';
 
+const pricingInputFor = (input: CreateVendorOrderDto) => ({
+  orderType: input.orderType,
+  handling: input.handling,
+  declaredValue: input.declaredValue,
+  lengthCm: input.lengthCm,
+  widthCm: input.widthCm,
+  heightCm: input.heightCm,
+  weightKg: input.weightKg,
+  quantity: input.quantity,
+});
+
+const assertQuoteMatchesParcel = (
+  quote: { pricingInput: unknown },
+  input: CreateVendorOrderDto,
+) => {
+  if (
+    quote.pricingInput &&
+    JSON.stringify(quote.pricingInput) !==
+      JSON.stringify(pricingInputFor(input))
+  )
+    throw new ConflictException(
+      'Parcel details changed after pricing; request a new quote',
+    );
+};
+
 @Injectable()
 export class OrdersService {
   constructor(
@@ -175,6 +200,7 @@ export class OrdersService {
       : null;
     if (input.quoteReference && !quote)
       throw new ConflictException('Quote is invalid or expired');
+    if (quote) assertQuoteMatchesParcel(quote, input);
     const locations = await this.resolveLocations(input);
     const order = await this.db.$transaction(async (tx) => {
       const resolveCustomer = async (
@@ -367,6 +393,7 @@ export class OrdersService {
       },
     });
     if (!quote) throw new ConflictException('Quote is invalid or expired');
+    assertQuoteMatchesParcel(quote, input);
     const previous = await this.db.idempotencyRecord.findUnique({
       where: { scope_key: { scope: `public-order:${vendor.id}`, key } },
     });

@@ -80,6 +80,7 @@ enum ChallengeType {
   EMAIL_VERIFICATION
   INVITATION
   TRANSACTION_PIN_RESET
+  PASSWORD_RESET
 }
 
 enum SettlementEntrySource {
@@ -347,6 +348,7 @@ model PricingQuote {
   publicReference  String         @unique
   pickup           Json
   delivery         Json
+  pricingInput     Json?
   distanceMetres   Int
   durationSeconds  Int
   pricePerKmMinor  Int

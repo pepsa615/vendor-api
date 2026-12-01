@@ -52,6 +52,9 @@ const schema = z.object({
   PEPSA_ORDER_SECURITY_TOKEN: z.string().min(16).optional(),
   PEPSA_ORDER_COST_TYPE: z.string().min(1).default('VENDOR_PREPAID'),
   PEPSA_ORDER_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  BAS_API_URL: z.url().optional(),
+  BAS_API_KEY: z.string().min(1).optional(),
+  BAS_API_SECRET: z.string().min(1).optional(),
   VENDOR_ORDER_SIGNING_KEY_ID: z.string().min(1).optional(),
   ORDER_VENDOR_SIGNING_KEY_ID: z.string().min(1).optional(),
   /** One-time secret from pepsa-order webhook subscription registration. */

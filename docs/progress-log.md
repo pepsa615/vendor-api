@@ -2,6 +2,15 @@
 
 Governance version: `2026.10.14-m0`
 
+## 2026-11-29 — BAS-authoritative interstate pricing
+
+- Preserved vendor-owned same-city pricing while routing cross-city/state quotes to BAS through a bounded, separately credentialed integration adapter.
+- Extended quote requests with the parcel inputs required by interstate pricing and moved vendor-assisted quote creation until after parcel entry; the price remains visible for review before order creation.
+- Persisted the pricing input snapshot and reject order submission when price-affecting parcel details differ from the quoted values.
+- Added BAS configuration keys, Prisma migrations, OpenAPI regeneration and refreshed frontend generated types.
+- Verification: backend Prisma generation, strict typecheck and all 77 unit/security tests passed; frontend strict typecheck and OpenAPI drift check passed.
+- Deployment remains blocked until operations resolves duplicate placeholder routes and activates a validated BAS interstate price book.
+
 Append entries; never rewrite historical evidence.
 
 ## 2026-10-14 — M0 implementation started

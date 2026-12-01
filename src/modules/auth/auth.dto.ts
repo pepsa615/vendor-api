@@ -47,6 +47,17 @@ export class LoginDto {
   password: string;
 }
 
+export class RequestPasswordResetDto {
+  @ApiProperty() @IsEmail() email: string;
+}
+
+export class ResetPasswordDto {
+  @ApiProperty() @IsEmail() email: string;
+  @ApiProperty() @IsString() @Matches(/^\d{6}$/) code: string;
+  @ApiProperty({ minLength: 12, writeOnly: true })
+  @IsString() @MinLength(12) @MaxLength(128) newPassword: string;
+}
+
 export class ChangePasswordDto {
   @ApiProperty({ writeOnly: true })
   @IsString()

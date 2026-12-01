@@ -3,7 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { PricingService } from './pricing.service.js';
 
 describe('PricingService tier policy', () => {
-  const service = new PricingService({} as never, {} as never, {} as never);
+  const service = new PricingService(
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+  );
   const tiers = [
     { tierNumber: 1, minMetres: 0, maxMetres: 5000, discountBps: 100 },
     { tierNumber: 2, minMetres: 5000, maxMetres: 10000, discountBps: 200 },

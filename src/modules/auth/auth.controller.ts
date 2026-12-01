@@ -18,6 +18,8 @@ import {
   CompleteInvitationDto,
   LoginDto,
   RegisterDto,
+  RequestPasswordResetDto,
+  ResetPasswordDto,
   ResendCodeDto,
   VerifyEmailDto,
 } from './auth.dto.js';
@@ -59,6 +61,16 @@ export class AuthController {
     response.cookie('pepsa_vendor_refresh', result.refreshToken, cookieOptions);
     const { refreshToken: _, ...safe } = result;
     return safe;
+  }
+
+  @Post('password-recovery/request')
+  requestPasswordReset(@Body() body: RequestPasswordResetDto) {
+    return this.auth.requestPasswordReset(body.email);
+  }
+
+  @Post('password-recovery/reset')
+  resetPassword(@Body() body: ResetPasswordDto) {
+    return this.auth.resetPassword(body);
   }
 
   @Post('refresh')

@@ -9,6 +9,7 @@ import { AuditService } from '../../common/audit/audit.service.js';
 import { PrismaService } from '../../core/database/prisma.service.js';
 import { MapsService } from '../../integrations/maps/maps.service.js';
 import type { CreateQuoteDto, UpdatePricingDto } from './pricing.dto.js';
+import { BasPricingAdapter } from '../../integrations/pricing/bas-pricing.adapter.js';
 
 @Injectable()
 export class PricingService {
@@ -16,6 +17,7 @@ export class PricingService {
     private readonly db: PrismaService,
     private readonly maps: MapsService,
     private readonly audit: AuditService,
+    private readonly bas: BasPricingAdapter,
   ) {}
 
   async current(tenantId: string) {
@@ -195,11 +197,56 @@ export class PricingService {
       this.maps.resolveAddress(input.pickup),
       this.maps.resolveAddress(input.delivery),
     ]);
-    if (
+    const pricingInput = {
+      orderType: input.orderType,
+      handling: input.handling,
+      declaredValue: input.declaredValue,
+      lengthCm: input.lengthCm,
+      widthCm: input.widthCm,
+      heightCm: input.heightCm,
+      weightKg: input.weightKg,
+      quantity: input.quantity,
+    };
+    const interstate =
       pickup.normalizedCity !== delivery.normalizedCity ||
-      pickup.normalizedState !== delivery.normalizedState
-    )
-      throw new BadRequestException('Only same-city delivery is supported');
+      pickup.normalizedState !== delivery.normalizedState;
+    if (interstate) {
+      const external = await this.bas.quoteInterstate({
+        pickup,
+        delivery,
+        sender: input.sender,
+        receiver: input.receiver,
+        category: input.orderType,
+        handling: input.handling,
+        declaredValue: input.declaredValue,
+        weightKg: input.weightKg,
+        dimensionsCm: {
+          length: input.lengthCm,
+          width: input.widthCm,
+          height: input.heightCm,
+        },
+        quantity: input.quantity,
+        description: input.itemDescription,
+      });
+      return this.db.pricingQuote.create({
+        data: {
+          tenantId,
+          pricingSettingId: setting.id,
+          publicReference: `Q-${randomBytes(8).toString('hex').toUpperCase()}`,
+          pickup: pickup as any,
+          delivery: delivery as any,
+          pricingInput,
+          distanceMetres: external.distanceMetres,
+          durationSeconds: external.durationSeconds,
+          pricePerKmMinor: 0,
+          discountBps: 0,
+          baseAmountMinor: external.amountMinor,
+          finalAmountMinor: external.amountMinor,
+          currency: external.currency,
+          expiresAt: external.expiresAt,
+        },
+      });
+    }
     const route = await this.maps.distance(pickup, delivery);
     const tier = this.tierForDistance(route.distanceMetres, setting.tiers);
     if (!tier)
@@ -218,6 +265,7 @@ export class PricingService {
         publicReference: `Q-${randomBytes(8).toString('hex').toUpperCase()}`,
         pickup: pickup as any,
         delivery: delivery as any,
+        pricingInput,
         ...route,
         pricePerKmMinor: setting.pricePerKmMinor,
         discountBps: tier.discountBps,

@@ -23,6 +23,7 @@ import type {
   LoginDto,
   RegisterDto,
   VerifyEmailDto,
+  ResetPasswordDto,
 } from './auth.dto.js';
 
 @Injectable()
@@ -236,6 +237,38 @@ export class AuthService {
       expiresIn: 900,
       user: this.context(user, permissions),
     };
+  }
+
+  async requestPasswordReset(email: string) {
+    const normalizedEmail = normalizeEmail(email);
+    const user = await this.db.user.findUnique({ where: { normalizedEmail } });
+    if (!user) return { accepted: true };
+    const recent = await this.db.authChallenge.count({ where: { userId: user.id, type: 'PASSWORD_RESET', createdAt: { gt: new Date(Date.now() - 15 * 60_000) } } });
+    if (recent >= 3) return { accepted: true };
+    const code = verificationCode();
+    await this.db.$transaction([
+      this.db.authChallenge.create({ data: { userId: user.id, type: 'PASSWORD_RESET', tokenHash: sha256(`${normalizedEmail}:${code}`), expiresAt: new Date(Date.now() + 15 * 60_000) } }),
+      this.db.emailOutbox.create({ data: { recipient: normalizedEmail, template: 'reset-password', payload: { code } } }),
+    ]);
+    return { accepted: true };
+  }
+
+  async resetPassword(input: ResetPasswordDto) {
+    const normalizedEmail = normalizeEmail(input.email);
+    const user = await this.db.user.findUnique({ where: { normalizedEmail } });
+    if (!user) throw new UnauthorizedException('Invalid or expired reset code');
+    const challenge = await this.db.authChallenge.findFirst({ where: { userId: user.id, type: 'PASSWORD_RESET', consumedAt: null }, orderBy: { createdAt: 'desc' } });
+    if (!challenge || challenge.expiresAt <= new Date() || challenge.attempts >= 5 || challenge.tokenHash !== sha256(`${normalizedEmail}:${input.code}`)) {
+      if (challenge) await this.db.authChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
+      throw new UnauthorizedException('Invalid or expired reset code');
+    }
+    await this.db.$transaction([
+      this.db.authChallenge.update({ where: { id: challenge.id }, data: { consumedAt: new Date() } }),
+      this.db.user.update({ where: { id: user.id }, data: { passwordHash: await this.hashPassword(input.newPassword), tokenVersion: { increment: 1 } } }),
+      this.db.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } }),
+    ]);
+    await this.audit.record({ tenantId: user.tenantId, actorId: user.id, action: 'auth.password_reset' });
+    return { changed: true };
   }
 
   async refresh(refreshToken: string | undefined) {

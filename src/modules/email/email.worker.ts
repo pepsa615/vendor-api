@@ -118,6 +118,14 @@ export class EmailWorker implements OnModuleInit, OnModuleDestroy {
         textBody: '',
       });
     }
+    if (template === 'reset-password') {
+      return wrapPepsaEmail({
+        title: 'Reset your Pepsa Vendor password', greeting: 'Hello,',
+        preheader: `Your password reset code is ${payload.code ?? ''}`,
+        paragraphs: ['Use this code to reset your password.', `Reset code: **${payload.code ?? ''}**`, 'This code expires in 15 minutes.'],
+        footerNote: 'If you did not request this reset, contact support immediately.', textBody: '',
+      });
+    }
     if (template === 'workflow-notification') {
       const url = payload.href
         ? `${process.env.FRONTEND_URL ?? 'http://localhost:5173'}${payload.href}`
