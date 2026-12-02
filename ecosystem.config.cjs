@@ -20,6 +20,10 @@ module.exports = {
       merge_logs: true,
       time: true,
       env: {
+        // Pin the lane-specific values loaded from shared/.env into this PM2
+        // application. Without this, a later staging deploy can leave the
+        // production process with staging CORS/session configuration.
+        ...process.env,
         NODE_ENV: 'production',
         PORT: port,
       },

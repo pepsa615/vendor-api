@@ -2,6 +2,11 @@
 
 Governance version: `2026.10.14-m0`
 
+## 2026-12-02 — Lane-safe PM2 environment
+
+- Pinned the lane-specific `shared/.env` values into each PM2 application definition so a staging reload cannot leave production using staging CORS and frontend configuration.
+- Production and staging health/CORS probes are required after deployment.
+
 ## 2026-11-29 — BAS-authoritative interstate pricing
 
 - Preserved vendor-owned same-city pricing while routing cross-city/state quotes to BAS through a bounded, separately credentialed integration adapter.
