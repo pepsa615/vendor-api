@@ -264,7 +264,19 @@ export class AuthService {
     }
     await this.db.$transaction([
       this.db.authChallenge.update({ where: { id: challenge.id }, data: { consumedAt: new Date() } }),
-      this.db.user.update({ where: { id: user.id }, data: { passwordHash: await this.hashPassword(input.newPassword), tokenVersion: { increment: 1 } } }),
+      // A successful recovery proves control of the vendor's email address.
+      // Legacy owners are imported as PENDING with an unusable random secret;
+      // promote them here so the new password can actually be used to sign in
+      // and continue the still-gated onboarding/KYC journey.
+      this.db.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash: await this.hashPassword(input.newPassword),
+          status: user.status === 'PENDING' ? 'ACTIVE' : user.status,
+          emailVerifiedAt: user.emailVerifiedAt ?? new Date(),
+          tokenVersion: { increment: 1 },
+        },
+      }),
       this.db.session.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } }),
     ]);
     await this.audit.record({ tenantId: user.tenantId, actorId: user.id, action: 'auth.password_reset' });
