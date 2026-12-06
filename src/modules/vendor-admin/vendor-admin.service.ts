@@ -635,7 +635,7 @@ export class VendorAdminService {
       },
     });
     if (!value) throw new NotFoundException('Vendor not found');
-    const [orders, dispatches, settlement, debts] = await Promise.all([
+    const [orders, dispatches, settlement, debts, recentOrders, recentTransactions, fleet] = await Promise.all([
       this.db.order.groupBy({
         where: { tenantId: id },
         by: ['source', 'status'],
@@ -657,10 +657,79 @@ export class VendorAdminService {
         _sum: { amountMinor: true, collectedMinor: true },
         _count: { _all: true },
       }),
+      this.db.order.findMany({
+        where: { tenantId: id },
+        select: {
+          id: true,
+          publicReference: true,
+          source: true,
+          status: true,
+          paymentStatus: true,
+          deliveryStatus: true,
+          amountMinor: true,
+          currency: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 12,
+      }),
+      this.db.vendorSettlementEntry.findMany({
+        where: { tenantId: id },
+        select: {
+          id: true,
+          source: true,
+          sourceReference: true,
+          counterpartyName: true,
+          totalAmountMinor: true,
+          earningsMinor: true,
+          currency: true,
+          status: true,
+          paymentReference: true,
+          createdAt: true,
+          completedAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 12,
+      }),
+      this.db.dispatcher.findMany({
+        where: { tenantId: id },
+        select: {
+          id: true,
+          status: true,
+          availability: true,
+          totalOrdersPicked: true,
+          riderUserId: true,
+          riderProvisioningStatus: true,
+          riderAccountStatus: true,
+          riderLastSyncedAt: true,
+          updatedAt: true,
+          latestRevision: {
+            select: {
+              firstName: true,
+              lastName: true,
+              phone: true,
+              city: true,
+              state: true,
+              engagementType: true,
+              vehicleType: true,
+              vehicleBrand: true,
+              plateNumber: true,
+              revenueSharePct: true,
+            },
+          },
+          _count: { select: { dispatches: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 100,
+      }),
     ]);
     return {
       ...value,
       performance: { orders, dispatches },
+      recentOrders,
+      recentTransactions,
+      fleet,
       finance: {
         classification: 'PROJECTED',
         projectionCount: settlement._count._all,
