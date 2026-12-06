@@ -214,7 +214,7 @@ export class ProvisioningService {
                 proof_of_address_document_id: imported.get('proof_of_address'),
               },
             },
-            `vendor-wallet:v2:${saga.tenantId}:${saga.applicationId}`,
+            `vendor-wallet:v3:${saga.tenantId}:${saga.applicationId}:${saga.attempts}`,
           );
         } catch (createError) {
           // An ambiguous create response or a concurrent retry may still have

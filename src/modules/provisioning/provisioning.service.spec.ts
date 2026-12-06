@@ -95,7 +95,7 @@ describe('ProvisioningService', () => {
           proof_of_address_document_id: 'pay-doc-address',
         }),
       }),
-      'vendor-wallet:v2:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555',
+      'vendor-wallet:v3:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555:1',
     );
     const payload = payment.createWallet.mock.calls[0]?.[0];
     expect(payload.kyc.date_of_birth).toBe('1990-01-01');
