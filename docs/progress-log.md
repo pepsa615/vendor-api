@@ -301,6 +301,7 @@ Append entries; never rewrite historical evidence.
 
 - Added a Vendor API proxy dedicated to internal account enquiry. Pepsa recipients now resolve through Payment's tenant-scoped ledger endpoint, while external accounts retain the existing 9PSB route.
 - Vendor server typecheck and build passed. Payment sandbox API and Vendor staging API were rebuilt, restarted, and returned healthy readiness checks.
+
 ## 2026-11-08 — Open-dispatch post-grouping settlement
 
 - Open-dispatch completion now resolves Pepsa Order's final post-grouping rider payout before settlement credit. Pepsa earnings are recorded as reserved funding minus final rider payout, preserving both the original markup and the grouping fee.
@@ -314,6 +315,14 @@ Append entries; never rewrite historical evidence.
 - Duplicate-wallet recovery now adopts only a wallet owned by the same Vendor external ID. If the conflict belongs to another identity, the original actionable conflict is preserved instead of being overwritten by a misleading wallet-not-found error.
 - Identity ownership conflicts move directly to governed manual review instead of retrying a permanent KYC collision and repeatedly importing documents.
 - Verification: Vendor server typecheck and all 25 test files/77 tests passed; Admin frontend typecheck and all 5 tests passed.
+
 ## 2026-11-16 — Versioned registration consent
 
 - Vendor registration now requires separate Terms, Privacy, and Indemnity assertions and appends one audit event per accepted document/version.
+
+## 2026-12-06 — Approval provisioning recovery and legacy profile hydration
+
+- Vendor approval now reconciles an existing tenant-owned Payment wallet before exporting KYC or creating another identity. New creates use a versioned idempotency key so an earlier rejected payload cannot permanently block a corrected retry.
+- Payment dates of birth are normalized to the documented `YYYY-MM-DD` calendar-date contract.
+- Imported owners now receive their safe existing name, phone, and business identity in the onboarding draft after password recovery; sensitive KYC values remain intentionally blank.
+- Verification: all 25 unit files / 77 tests, TypeScript typecheck, and lint passed.

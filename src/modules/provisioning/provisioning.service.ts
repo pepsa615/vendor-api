@@ -42,6 +42,19 @@ export function normalizeE164Phone(
   return '+2348000000000';
 }
 
+export function normalizePaymentDateOfBirth(
+  value?: string | null,
+): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? new Date(`${trimmed}T00:00:00.000Z`)
+    : new Date(trimmed);
+  return Number.isNaN(parsed.valueOf())
+    ? undefined
+    : parsed.toISOString().slice(0, 10);
+}
+
 @Injectable()
 export class ProvisioningService {
   constructor(
@@ -138,76 +151,84 @@ export class ProvisioningService {
       };
       if (!snapshot.encryptedNin || snapshot.documents?.length !== 2)
         throw new Error('Approved Payment KYC snapshot is incomplete');
-      await this.db.vendorProvisioningSaga.update({
-        where: { id },
-        data: { status: 'KYC_EXPORTING' },
-      });
-      const imported = new Map<string, string>();
-      for (const document of snapshot.documents) {
-        const sourceUrl = await this.storage.signedDownload(document.objectKey);
-        imported.set(
-          document.type,
-          await this.payment.importKycDocument({
-            sourceUrl,
-            documentType: document.type,
-            contentType: document.contentType,
-            contentLength: document.contentLength,
-            checksumSha256: document.checksumSha256,
-          }),
-        );
-      }
-      await this.db.vendorProvisioningSaga.update({
-        where: { id },
-        data: { status: 'PAYMENT_USER_CREATING' },
-      });
       const resolvedAddress =
         snapshot.address && snapshot.address.trim().length >= 5
           ? snapshot.address.trim().slice(0, 500)
           : 'Plot 1, Commercial Ave, Lagos, Nigeria';
-      const resolvedDob = snapshot.dateOfBirth
-        ? snapshot.dateOfBirth.includes('T')
-          ? snapshot.dateOfBirth.slice(0, 10)
-          : snapshot.dateOfBirth
-        : undefined;
+      const resolvedDob = normalizePaymentDateOfBirth(snapshot.dateOfBirth);
       let wallet: {
         user_id: string;
         wallet_id: string;
         settlement_wallet_id?: string | null;
       };
       try {
-        wallet = await this.payment.createWallet(
-          {
-            external_user_id: saga.tenantId,
-            // Payment treats all logistics partners as vendor wallets. The
-            // Vendor entity type only controls the submitted KYC shape.
-            user_type: 'vendor',
-            kyc: {
-              full_name: saga.vendor.businessName.trim().slice(0, 150),
-              phone_number: normalizeE164Phone(
-                snapshot.phone,
-                saga.vendor.phone,
-              ),
-              address: resolvedAddress,
-              ...(resolvedDob ? { date_of_birth: resolvedDob } : {}),
-              nin: decryptSensitive(snapshot.encryptedNin).replace(/\D/g, ''),
-              proof_of_nin_document_id: imported.get('proof_of_nin'),
-              proof_of_address_document_id: imported.get('proof_of_address'),
-            },
-          },
-          `vendor-wallet:${saga.tenantId}:${saga.applicationId}`,
-        );
+        // A previous attempt can have committed in Payment while Vendor lost
+        // the response. Reconcile first so approval retries never create a
+        // duplicate identity or get trapped behind an old idempotency record.
+        wallet = await this.payment.getWalletByExternalId(saga.tenantId);
       } catch (error) {
-        // Re-approval / duplicate identity: adopt the wallet already linked to
-        // this tenant instead of leaving the vendor stuck in FAILED_RETRYABLE.
-        if (!(error instanceof HttpException) || error.getStatus() !== 409)
+        if (!(error instanceof HttpException) || error.getStatus() !== 404)
           throw error;
+
+        await this.db.vendorProvisioningSaga.update({
+          where: { id },
+          data: { status: 'KYC_EXPORTING' },
+        });
+        const imported = new Map<string, string>();
+        for (const document of snapshot.documents) {
+          const sourceUrl = await this.storage.signedDownload(
+            document.objectKey,
+          );
+          imported.set(
+            document.type,
+            await this.payment.importKycDocument({
+              sourceUrl,
+              documentType: document.type,
+              contentType: document.contentType,
+              contentLength: document.contentLength,
+              checksumSha256: document.checksumSha256,
+            }),
+          );
+        }
+        await this.db.vendorProvisioningSaga.update({
+          where: { id },
+          data: { status: 'PAYMENT_USER_CREATING' },
+        });
         try {
-          wallet = await this.payment.getWalletByExternalId(saga.tenantId);
-        } catch {
-          // A uniqueness conflict can also mean the submitted identity belongs
-          // to another Payment user. Never replace that useful conflict with a
-          // misleading "wallet not found" response for this external ID.
-          throw error;
+          wallet = await this.payment.createWallet(
+            {
+              external_user_id: saga.tenantId,
+              // Payment treats all logistics partners as vendor wallets. The
+              // Vendor entity type only controls the submitted KYC shape.
+              user_type: 'vendor',
+              kyc: {
+                full_name: saga.vendor.businessName.trim().slice(0, 150),
+                phone_number: normalizeE164Phone(
+                  snapshot.phone,
+                  saga.vendor.phone,
+                ),
+                address: resolvedAddress,
+                ...(resolvedDob ? { date_of_birth: resolvedDob } : {}),
+                nin: decryptSensitive(snapshot.encryptedNin).replace(/\D/g, ''),
+                proof_of_nin_document_id: imported.get('proof_of_nin'),
+                proof_of_address_document_id: imported.get('proof_of_address'),
+              },
+            },
+            `vendor-wallet:v2:${saga.tenantId}:${saga.applicationId}`,
+          );
+        } catch (createError) {
+          // An ambiguous create response or a concurrent retry may still have
+          // committed. Only adopt the identity scoped to this exact tenant.
+          if (
+            !(createError instanceof HttpException) ||
+            createError.getStatus() !== 409
+          )
+            throw createError;
+          try {
+            wallet = await this.payment.getWalletByExternalId(saga.tenantId);
+          } catch {
+            throw createError;
+          }
         }
       }
       return await this.db.$transaction(async (tx) => {

@@ -10,7 +10,11 @@ describe('ProvisioningService', () => {
   });
 
   it('exports approved documents and creates exactly one Payment identity', async () => {
+    const { NotFoundException } = await import('@nestjs/common');
     const payment = {
+      getWalletByExternalId: vi
+        .fn()
+        .mockRejectedValue(new NotFoundException('missing')),
       importKycDocument: vi
         .fn()
         .mockResolvedValueOnce('pay-doc-nin')
@@ -91,18 +95,19 @@ describe('ProvisioningService', () => {
           proof_of_address_document_id: 'pay-doc-address',
         }),
       }),
-      'vendor-wallet:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555',
+      'vendor-wallet:v2:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555',
     );
+    const payload = payment.createWallet.mock.calls[0]?.[0];
+    expect(payload.kyc.date_of_birth).toBe('1990-01-01');
   });
 
-  it('reuses an existing Payment wallet when create returns identity conflict', async () => {
-    const { ConflictException } = await import('@nestjs/common');
+  it('reuses an existing Payment wallet before exporting KYC again', async () => {
     const payment = {
       importKycDocument: vi
         .fn()
         .mockResolvedValueOnce('pay-doc-nin')
         .mockResolvedValueOnce('pay-doc-address'),
-      createWallet: vi.fn().mockRejectedValue(new ConflictException('exists')),
+      createWallet: vi.fn(),
       getWalletByExternalId: vi.fn().mockResolvedValue({
         user_id: '11111111-1111-4111-8111-111111111111',
         wallet_id: '22222222-2222-4222-8222-222222222222',
@@ -166,7 +171,8 @@ describe('ProvisioningService', () => {
       storage as never,
     ).process('saga-2');
     expect(result).toEqual({ status: 'ACTIVE' });
-    expect(payment.createWallet).toHaveBeenCalledTimes(1);
+    expect(payment.createWallet).not.toHaveBeenCalled();
+    expect(payment.importKycDocument).not.toHaveBeenCalled();
     expect(payment.getWalletByExternalId).toHaveBeenCalledWith(saga.tenantId);
     expect(tx.vendor.update).toHaveBeenCalledWith(
       expect.objectContaining({

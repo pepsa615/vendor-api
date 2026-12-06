@@ -38,8 +38,38 @@ export class OnboardingService {
 
   async get(tenantId: string) {
     const application = await this.draft(tenantId);
+    const [vendor, owner] = await Promise.all([
+      this.db.vendor.findUniqueOrThrow({ where: { id: tenantId } }),
+      this.db.user.findFirst({
+        where: { tenantId },
+        orderBy: { createdAt: 'asc' },
+        select: { firstName: true, lastName: true, phone: true },
+      }),
+    ]);
+    const savedPersonal =
+      application.personalData && typeof application.personalData === 'object'
+        ? (application.personalData as Record<string, unknown>)
+        : {};
+    const savedBusiness =
+      application.businessData && typeof application.businessData === 'object'
+        ? (application.businessData as Record<string, unknown>)
+        : {};
     return {
       ...application,
+      // Imported accounts start with a draft application. Hydrate safe,
+      // already-known identity fields so recovery does not send the owner to
+      // an apparently blank profile. Sensitive KYC values are never inferred.
+      personalData: {
+        firstName: owner?.firstName ?? '',
+        lastName: owner?.lastName ?? '',
+        phone: owner?.phone ?? vendor.phone,
+        ...savedPersonal,
+      },
+      businessData: {
+        legalName: vendor.businessName,
+        phone: vendor.phone,
+        ...savedBusiness,
+      },
       directors: application.directors.map(
         ({ encryptedIdentityNo: _, identityFingerprint: __, ...director }) =>
           director,
