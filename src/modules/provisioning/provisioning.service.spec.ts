@@ -82,7 +82,7 @@ describe('ProvisioningService', () => {
       storage as never,
     ).process('saga-1');
     expect(result).toEqual({ status: 'ACTIVE' });
-    expect(payment.importKycDocument).toHaveBeenCalledTimes(2);
+    expect(payment.importKycDocument).not.toHaveBeenCalled();
     expect(payment.createWallet).toHaveBeenCalledTimes(1);
     expect(payment.createWallet).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -90,15 +90,13 @@ describe('ProvisioningService', () => {
         kyc: expect.objectContaining({
           full_name: 'Vendor Ltd',
           phone_number: '+2348012345678',
-          nin: '12345678901',
-          proof_of_nin_document_id: 'pay-doc-nin',
-          proof_of_address_document_id: 'pay-doc-address',
         }),
       }),
-      'vendor-wallet:v3:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555:1',
+      'vendor-wallet:v1:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555:1',
     );
     const payload = payment.createWallet.mock.calls[0]?.[0];
-    expect(payload.kyc.date_of_birth).toBe('1990-01-01');
+    expect(payload.kyc.nin).toBeUndefined();
+    expect(payload.kyc.proof_of_nin_document_id).toBeUndefined();
   });
 
   it('reuses an existing Payment wallet before exporting KYC again', async () => {

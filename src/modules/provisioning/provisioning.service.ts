@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../core/database/prisma.service.js';
 import { PaymentService } from '../../integrations/payment/payment.service.js';
 import { DocumentStorageService } from '../../integrations/storage/document-storage.service.js';
-import { decryptSensitive } from '../../common/security/crypto.js';
 
 export function normalizeE164Phone(
   raw?: string | null,
@@ -149,13 +148,15 @@ export class ProvisioningService {
           checksumSha256: string;
         }>;
       };
-      if (!snapshot.encryptedNin || snapshot.documents?.length !== 2)
-        throw new Error('Approved Payment KYC snapshot is incomplete');
+      const phone = normalizeE164Phone(snapshot.phone, saga.vendor.phone);
+      if (!saga.vendor.businessName?.trim() && !snapshot.fullName?.trim())
+        throw new Error('Approved Payment KYC snapshot is missing a business name');
+      if (!phone || phone === '+2348000000000')
+        throw new Error('Approved Payment KYC snapshot is missing a phone number');
       const resolvedAddress =
         snapshot.address && snapshot.address.trim().length >= 5
           ? snapshot.address.trim().slice(0, 500)
-          : 'Plot 1, Commercial Ave, Lagos, Nigeria';
-      const resolvedDob = normalizePaymentDateOfBirth(snapshot.dateOfBirth);
+          : undefined;
       let wallet: {
         user_id: string;
         wallet_id: string;
@@ -170,26 +171,9 @@ export class ProvisioningService {
         if (!(error instanceof HttpException) || error.getStatus() !== 404)
           throw error;
 
-        await this.db.vendorProvisioningSaga.update({
-          where: { id },
-          data: { status: 'KYC_EXPORTING' },
-        });
-        const imported = new Map<string, string>();
-        for (const document of snapshot.documents) {
-          const sourceUrl = await this.storage.signedDownload(
-            document.objectKey,
-          );
-          imported.set(
-            document.type,
-            await this.payment.importKycDocument({
-              sourceUrl,
-              documentType: document.type,
-              contentType: document.contentType,
-              contentLength: document.contentLength,
-              checksumSha256: document.checksumSha256,
-            }),
-          );
-        }
+        // 9PSB static VA only needs account name. Pepsa opens at Tier 1 with
+        // name + phone; NIN/docs stay on Vendor as Pepsa reference and are not
+        // required for wallet/SVA create.
         await this.db.vendorProvisioningSaga.update({
           where: { id },
           data: { status: 'PAYMENT_USER_CREATING' },
@@ -198,23 +182,17 @@ export class ProvisioningService {
           wallet = await this.payment.createWallet(
             {
               external_user_id: saga.tenantId,
-              // Payment treats all logistics partners as vendor wallets. The
-              // Vendor entity type only controls the submitted KYC shape.
+              // Payment treats all logistics partners as vendor wallets.
               user_type: 'vendor',
               kyc: {
-                full_name: saga.vendor.businessName.trim().slice(0, 150),
-                phone_number: normalizeE164Phone(
-                  snapshot.phone,
-                  saga.vendor.phone,
-                ),
-                address: resolvedAddress,
-                ...(resolvedDob ? { date_of_birth: resolvedDob } : {}),
-                nin: decryptSensitive(snapshot.encryptedNin).replace(/\D/g, ''),
-                proof_of_nin_document_id: imported.get('proof_of_nin'),
-                proof_of_address_document_id: imported.get('proof_of_address'),
+                full_name: (saga.vendor.businessName || snapshot.fullName || '')
+                  .trim()
+                  .slice(0, 150),
+                phone_number: phone,
+                ...(resolvedAddress ? { address: resolvedAddress } : {}),
               },
             },
-            `vendor-wallet:v3:${saga.tenantId}:${saga.applicationId}:${saga.attempts}`,
+            `vendor-wallet:v1:${saga.tenantId}:${saga.applicationId}:${saga.attempts}`,
           );
         } catch (createError) {
           // An ambiguous create response or a concurrent retry may still have
