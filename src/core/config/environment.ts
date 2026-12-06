@@ -7,7 +7,7 @@ const schema = z.object({
   DEPLOYMENT_ENVIRONMENT: z
     .enum(['development', 'test', 'staging', 'production'])
     .default('development'),
-  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3500),
   DATABASE_URL: z.url(),
   CORS_ORIGINS: z.string().default('http://localhost:5173'),
   AUTH_ISSUER: z.string().default('pepsa-vendor'),
