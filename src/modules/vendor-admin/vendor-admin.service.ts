@@ -672,7 +672,7 @@ export class VendorAdminService {
           updatedAt: true,
         },
         orderBy: { createdAt: 'desc' },
-        take: 12,
+        take: 50,
       }),
       this.db.vendorSettlementEntry.findMany({
         where: { tenantId: id },
@@ -690,7 +690,7 @@ export class VendorAdminService {
           completedAt: true,
         },
         orderBy: { createdAt: 'desc' },
-        take: 12,
+        take: 50,
       }),
       this.db.dispatcher.findMany({
         where: { tenantId: id },
@@ -721,7 +721,7 @@ export class VendorAdminService {
           _count: { select: { dispatches: true } },
         },
         orderBy: { updatedAt: 'desc' },
-        take: 100,
+        take: 200,
       }),
     ]);
     return {
