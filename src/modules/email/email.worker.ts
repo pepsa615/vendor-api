@@ -93,7 +93,7 @@ export class EmailWorker implements OnModuleInit, OnModuleDestroy {
     if (template === 'verify-email') {
       return wrapPepsaEmail({
         title: 'Verify your Pepsa Vendor account',
-        greeting: 'Hello,',
+        greeting: `Hello ${payload.businessName || 'Vendor'},`,
         preheader: `Your verification code is ${payload.code ?? ''}`,
         paragraphs: [
           'Use this code to verify your Pepsa Vendor account.',

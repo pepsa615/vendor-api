@@ -84,7 +84,7 @@ export class AuthService {
           data: {
             recipient: normalizedEmail,
             template: 'verify-email',
-            payload: { code },
+            payload: { code, businessName: vendor.businessName },
           },
         });
         return { vendorId: vendor.id, email: normalizedEmail };
@@ -160,7 +160,10 @@ export class AuthService {
 
   async resend(email: string) {
     const normalizedEmail = normalizeEmail(email);
-    const user = await this.db.user.findUnique({ where: { normalizedEmail } });
+    const user = await this.db.user.findUnique({
+      where: { normalizedEmail },
+      include: { vendor: { select: { businessName: true } } },
+    });
     if (!user || user.emailVerifiedAt) return { accepted: true };
     const recent = await this.db.authChallenge.count({
       where: {
@@ -188,7 +191,7 @@ export class AuthService {
         data: {
           recipient: normalizedEmail,
           template: 'verify-email',
-          payload: { code },
+          payload: { code, businessName: user.vendor.businessName },
         },
       }),
     ]);
