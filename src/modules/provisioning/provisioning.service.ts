@@ -174,6 +174,21 @@ export class ProvisioningService {
         // 9PSB static VA only needs account name. Pepsa opens at Tier 1 with
         // name + phone; NIN/docs stay on Vendor as Pepsa reference and are not
         // required for wallet/SVA create.
+        // Individual: "{owner name}-{business name}"; corporate: business name.
+        const businessName = (saga.vendor.businessName || '').trim();
+        const ownerName = (snapshot.fullName || '').trim();
+        const accountFullName = (
+          saga.vendor.type === 'INDIVIDUAL'
+            ? [ownerName, businessName].filter(Boolean).join('-')
+            : businessName || ownerName
+        )
+          .trim()
+          .slice(0, 150);
+        if (!accountFullName) {
+          throw new Error(
+            'Approved Payment KYC snapshot is missing a business name',
+          );
+        }
         await this.db.vendorProvisioningSaga.update({
           where: { id },
           data: { status: 'PAYMENT_USER_CREATING' },
@@ -185,14 +200,12 @@ export class ProvisioningService {
               // Payment treats all logistics partners as vendor wallets.
               user_type: 'vendor',
               kyc: {
-                full_name: (saga.vendor.businessName || snapshot.fullName || '')
-                  .trim()
-                  .slice(0, 150),
+                full_name: accountFullName,
                 phone_number: phone,
                 ...(resolvedAddress ? { address: resolvedAddress } : {}),
               },
             },
-            `vendor-wallet:v1:${saga.tenantId}:${saga.applicationId}:${saga.attempts}`,
+            `vendor-wallet:v2:${saga.tenantId}:${saga.applicationId}:${saga.attempts}`,
           );
         } catch (createError) {
           // An ambiguous create response or a concurrent retry may still have
