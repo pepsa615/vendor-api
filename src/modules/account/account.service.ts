@@ -66,8 +66,7 @@ export class AccountService {
       vendor.status !== 'APPROVED' ||
       vendor.paymentProvisioning !== 'ACTIVE' ||
       !vendor.externalCheckoutUserId ||
-      !vendor.paymentWalletId ||
-      !vendor.paymentSettlementId
+      !vendor.paymentWalletId
     )
       throw new ConflictException(
         `Vendor payment account is not active (${vendor.paymentProvisioning})`,
