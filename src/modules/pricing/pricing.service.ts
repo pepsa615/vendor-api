@@ -207,9 +207,22 @@ export class PricingService {
       weightKg: input.weightKg,
       quantity: input.quantity,
     };
-    const interstate =
-      pickup.normalizedCity !== delivery.normalizedCity ||
-      pickup.normalizedState !== delivery.normalizedState;
+    const normalizeRegion = (value: string) =>
+      value
+        .trim()
+        .toLowerCase()
+        .replace(/\s+state$/, '');
+    const sameState =
+      normalizeRegion(pickup.normalizedState) ===
+      normalizeRegion(delivery.normalizedState);
+    const bothInLagos =
+      sameState && normalizeRegion(pickup.normalizedState) === 'lagos';
+    let route = bothInLagos
+      ? await this.maps.distance(pickup, delivery)
+      : undefined;
+    const interstate = bothInLagos
+      ? route!.distanceMetres > 100_000
+      : !sameState || pickup.normalizedCity !== delivery.normalizedCity;
     if (interstate) {
       const external = await this.bas.quoteInterstate({
         pickup,
@@ -247,7 +260,7 @@ export class PricingService {
         },
       });
     }
-    const route = await this.maps.distance(pickup, delivery);
+    route ??= await this.maps.distance(pickup, delivery);
     const tier = this.tierForDistance(route.distanceMetres, setting.tiers);
     if (!tier)
       throw new BadRequestException(

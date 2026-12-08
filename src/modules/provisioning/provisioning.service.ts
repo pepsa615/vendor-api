@@ -150,9 +150,13 @@ export class ProvisioningService {
       };
       const phone = normalizeE164Phone(snapshot.phone, saga.vendor.phone);
       if (!saga.vendor.businessName?.trim() && !snapshot.fullName?.trim())
-        throw new Error('Approved Payment KYC snapshot is missing a business name');
+        throw new Error(
+          'Approved Payment KYC snapshot is missing a business name',
+        );
       if (!phone || phone === '+2348000000000')
-        throw new Error('Approved Payment KYC snapshot is missing a phone number');
+        throw new Error(
+          'Approved Payment KYC snapshot is missing a phone number',
+        );
       const resolvedAddress =
         snapshot.address && snapshot.address.trim().length >= 5
           ? snapshot.address.trim().slice(0, 500)
@@ -174,16 +178,18 @@ export class ProvisioningService {
         // 9PSB static VA only needs account name. Pepsa opens at Tier 1 with
         // name + phone; NIN/docs stay on Vendor as Pepsa reference and are not
         // required for wallet/SVA create.
-        // Individual: "{owner name}-{business name}"; corporate: business name.
+        // The virtual account belongs to the vendor business. The approved
+        // owner's identity is retained for KYC, but must never become the
+        // customer-facing account name.
         const businessName = (saga.vendor.businessName || '').trim();
         const ownerName = (snapshot.fullName || '').trim();
+        // Company/corporate: business name only.
+        // Individual: "{owner name}/{business name}".
         const accountFullName = (
-          saga.vendor.type === 'INDIVIDUAL'
-            ? [ownerName, businessName].filter(Boolean).join('-')
-            : businessName || ownerName
-        )
-          .trim()
-          .slice(0, 150);
+          saga.vendor.type === 'COMPANY'
+            ? businessName
+            : [ownerName, businessName].filter(Boolean).join('/')
+        ).slice(0, 150);
         if (!accountFullName) {
           throw new Error(
             'Approved Payment KYC snapshot is missing a business name',

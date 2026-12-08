@@ -30,7 +30,11 @@ describe('ProvisioningService', () => {
       tenantId: '44444444-4444-4444-8444-444444444444',
       applicationId: '55555555-5555-4555-8555-555555555555',
       attempts: 1,
-      vendor: { businessName: 'Vendor Ltd', phone: '+2348012345678' },
+      vendor: {
+        type: 'INDIVIDUAL',
+        businessName: 'Vendor Ltd',
+        phone: '+2348012345678',
+      },
       approvedKycSnapshot: {
         fullName: 'Ada Okafor',
         phone: '+2348012345678',
@@ -88,11 +92,11 @@ describe('ProvisioningService', () => {
       expect.objectContaining({
         user_type: 'vendor',
         kyc: expect.objectContaining({
-          full_name: 'Vendor Ltd',
+          full_name: 'Ada Okafor/Vendor Ltd',
           phone_number: '+2348012345678',
         }),
       }),
-      'vendor-wallet:v1:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555:1',
+      'vendor-wallet:v2:44444444-4444-4444-8444-444444444444:55555555-5555-4555-8555-555555555555:1',
     );
     const payload = payment.createWallet.mock.calls[0]?.[0];
     expect(payload.kyc.nin).toBeUndefined();
