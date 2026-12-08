@@ -590,6 +590,8 @@ export class VendorAdminService {
         type: true,
         status: true,
         paymentProvisioning: true,
+        paymentWalletId: true,
+        externalCheckoutUserId: true,
         dispatchCreationFrozen: true,
         createdAt: true,
         updatedAt: true,
