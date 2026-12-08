@@ -691,6 +691,85 @@ export class VendorAdminService {
         },
         orderBy: { createdAt: 'desc' },
         take: 50,
+      }).then(async (settlementRows) => {
+        const walletId = value.paymentWalletId;
+        if (!walletId) return settlementRows;
+        try {
+          const history = await this.payment.transactions(
+            walletId,
+            '?limit=50',
+          );
+          const rows = Array.isArray(history?.data)
+            ? history.data
+            : Array.isArray(history)
+              ? history
+              : [];
+          const mapped = rows.map(
+            (row: {
+              transaction_id?: string;
+              id?: string;
+              direction?: string;
+              type?: string;
+              status?: string;
+              amount?: string | number;
+              currency?: string;
+              destination_bank_name?: string | null;
+              destination_account_number?: string | null;
+              provider_reference?: string | null;
+              provider_ref?: string | null;
+              created_at?: string;
+              executed_at?: string | null;
+            }) => {
+              const amountMajor = Number(row.amount ?? 0);
+              const amountMinor = Number.isFinite(amountMajor)
+                ? Math.round(amountMajor * 100)
+                : 0;
+              const direction = String(row.direction ?? '').toLowerCase();
+              const type = String(row.type ?? '').toLowerCase();
+              const source =
+                direction === 'credit' || type.includes('credit')
+                  ? 'DEPOSIT'
+                  : direction === 'debit' || type.includes('debit')
+                    ? 'WITHDRAWAL'
+                    : type
+                      ? type.toUpperCase()
+                      : 'WALLET';
+              return {
+                id: String(row.transaction_id ?? row.id),
+                source,
+                sourceReference: String(
+                  row.provider_reference ??
+                    row.provider_ref ??
+                    row.transaction_id ??
+                    row.id,
+                ),
+                counterpartyName:
+                  row.destination_bank_name ??
+                  row.destination_account_number ??
+                  undefined,
+                totalAmountMinor: amountMinor,
+                earningsMinor: 0,
+                currency: String(row.currency ?? 'NGN'),
+                status: String(row.status ?? 'UNKNOWN').toUpperCase(),
+                paymentReference:
+                  row.provider_reference ?? row.provider_ref ?? undefined,
+                createdAt: new Date(row.created_at ?? Date.now()),
+                completedAt: row.executed_at
+                  ? new Date(row.executed_at)
+                  : undefined,
+              };
+            },
+          );
+          return [...settlementRows, ...mapped]
+            .sort(
+              (a, b) =>
+                new Date(b.createdAt).getTime() -
+                new Date(a.createdAt).getTime(),
+            )
+            .slice(0, 50);
+        } catch {
+          return settlementRows;
+        }
       }),
       this.db.dispatcher.findMany({
         where: { tenantId: id },
