@@ -41,11 +41,36 @@ export class PaymentService {
         },
       );
       const body = await response.json().catch(() => null);
-      if (!response.ok)
+      if (!response.ok) {
+        const nested =
+          body &&
+          typeof body === 'object' &&
+          'error' in body &&
+          body.error &&
+          typeof body.error === 'object'
+            ? (body.error as {
+                message?: unknown;
+                code?: unknown;
+                details?: unknown;
+              })
+            : null;
+        const message =
+          (typeof nested?.message === 'string' && nested.message.trim()) ||
+          (body &&
+          typeof body === 'object' &&
+          typeof (body as { message?: unknown }).message === 'string'
+            ? String((body as { message: string }).message)
+            : '') ||
+          'Payment request failed';
         throw new HttpException(
-          body ?? { message: 'Payment request failed' },
+          {
+            message,
+            code: nested?.code,
+            details: nested?.details ?? body,
+          },
           response.status,
         );
+      }
       return body as T;
     } catch (error) {
       if (
