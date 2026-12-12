@@ -8,6 +8,7 @@ import { AuditService } from '../../common/audit/audit.service.js';
 import { FeesService } from '../fees/fees.service.js';
 import { ProvisioningService } from '../provisioning/provisioning.service.js';
 import { PaymentService } from '../../integrations/payment/payment.service.js';
+import { RiderBackendService } from '../../integrations/rider/rider-backend.service.js';
 import type {
   ActivateFeePolicyDto,
   AdjustFeeAssessmentDto,
@@ -25,6 +26,7 @@ export class VendorAdminService {
     private readonly fees: FeesService,
     private readonly provisioning: ProvisioningService,
     private readonly payment: PaymentService,
+    private readonly riders: RiderBackendService,
   ) {}
 
   async idempotentMutation<T>(
@@ -637,7 +639,7 @@ export class VendorAdminService {
       },
     });
     if (!value) throw new NotFoundException('Vendor not found');
-    const [orders, dispatches, settlement, debts, recentOrders, recentTransactions, fleet] = await Promise.all([
+    const [orders, dispatches, settlement, debts, recentOrders, recentTransactions, fleet, riderFleet] = await Promise.all([
       this.db.order.groupBy({
         where: { tenantId: id },
         by: ['source', 'status'],
@@ -804,13 +806,40 @@ export class VendorAdminService {
         orderBy: { updatedAt: 'desc' },
         take: 200,
       }),
+      this.riders.vendorRiders(id).catch(() => []),
     ]);
+    const linkedRiderIds = new Set(fleet.map((row) => row.riderUserId).filter(Boolean));
+    const importedFleet = riderFleet.filter((row) => !linkedRiderIds.has(row.id)).map((row) => ({
+      id: row.id,
+      status: row.provisioningStatus === 'ACTIVE' ? 'APPROVED' : 'UNDER_REVIEW',
+      availability: row.activity === 'online',
+      totalOrdersPicked: row._count.assignments,
+      riderUserId: row.id,
+      riderProvisioningStatus: row.provisioningStatus,
+      riderAccountStatus: row.status,
+      riderLastSyncedAt: row.createdAt,
+      updatedAt: row.createdAt,
+      latestRevision: {
+        firstName: row.fname || row.name.split(/\s+/)[0] || row.name,
+        lastName: row.lname || row.name.split(/\s+/).slice(1).join(' '),
+        phone: row.phone,
+        city: row.city,
+        state: row.state,
+        engagementType: 'LEGACY_IMPORT',
+        vehicleType: row.vehicleType,
+        vehicleBrand: row.vehicleModel,
+        plateNumber: row.plateNo,
+        revenueSharePct: null,
+      },
+      _count: { dispatches: row._count.assignments },
+      source: 'RIDER_IMPORT',
+    }));
     return {
       ...value,
       performance: { orders, dispatches },
       recentOrders,
       recentTransactions,
-      fleet,
+      fleet: [...fleet, ...importedFleet],
       finance: {
         classification: 'PROJECTED',
         projectionCount: settlement._count._all,

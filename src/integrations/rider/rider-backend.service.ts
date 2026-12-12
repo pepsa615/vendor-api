@@ -67,11 +67,48 @@ export type RiderProvisioningState = {
   updatedAt: string | null;
 };
 
+export type VendorRider = {
+  id: string;
+  externalDispatcherId: string | null;
+  name: string;
+  fname: string | null;
+  lname: string | null;
+  email: string | null;
+  phone: string;
+  state: string;
+  city: string;
+  vehicleType: string;
+  vehicleModel: string | null;
+  plateNo: string | null;
+  activity: string;
+  status: string;
+  provisioningStatus: string;
+  createdAt: string;
+  _count: { assignments: number };
+};
+
 @Injectable()
 export class RiderBackendService {
   private readonly logger = new Logger(RiderBackendService.name);
 
   constructor(private readonly config: ConfigService) {}
+
+  async vendorRiders(vendorId: string): Promise<VendorRider[]> {
+    const base = this.config.get<string>('RIDER_FLEET_BASE_URL');
+    const token = this.config.get<string>('RIDER_PROVISIONING_API_TOKEN');
+    if (!base || !token) throw new Error('RIDER_PROVISIONING_NOT_CONFIGURED');
+    const response = await fetch(
+      new URL(`/v1/internal/riders/by-vendor/${encodeURIComponent(vendorId)}`, base.replace(/\/$/, '')),
+      {
+        headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(Number(this.config.get('RIDER_FLEET_TIMEOUT_MS') ?? 5000)),
+      },
+    );
+    if (!response.ok) throw new Error(`RIDER_VENDOR_LIST_${response.status}`);
+    const body = (await response.json()) as { items?: VendorRider[] };
+    return Array.isArray(body.items) ? body.items : [];
+  }
 
   async provisioningState(
     dispatcherId: string,

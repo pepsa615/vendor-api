@@ -119,33 +119,52 @@ export class PeopleService {
           }
         : {}),
     };
-    const [rows, total, online, active, inactive, all] =
-      await this.db.$transaction([
+    const [rows, remoteRows] = await Promise.all([
         this.db.dispatcher.findMany({
           where,
           include: { approvedRevision: true, latestRevision: true },
           orderBy: { createdAt: 'desc' },
-          skip: (query.page - 1) * query.pageSize,
-          take: query.pageSize,
+          take: 500,
         }),
-        this.db.dispatcher.count({ where }),
-        this.db.dispatcher.count({
-          where: { tenantId, status: 'APPROVED', availability: true },
-        }),
-        this.db.dispatcher.count({
-          where: { tenantId, status: 'APPROVED', availability: false },
-        }),
-        this.db.dispatcher.count({
-          where: { tenantId, status: { in: ['REJECTED', 'DISABLED'] } },
-        }),
-        this.db.dispatcher.count({ where: { tenantId } }),
+        this.riders.vendorRiders(tenantId).catch(() => []),
       ]);
+    const local = rows.map((row) => this.listItem(row));
+    const linkedRiderIds = new Set(rows.map((row) => row.riderUserId).filter(Boolean));
+    const search = query.search?.trim().toLowerCase();
+    const external = remoteRows
+      .filter((rider) => !linkedRiderIds.has(rider.id))
+      .map((rider) => ({
+        id: rider.id,
+        firstName: rider.fname || rider.name.split(/\s+/)[0] || rider.name,
+        lastName: rider.lname || rider.name.split(/\s+/).slice(1).join(' '),
+        email: rider.email ?? '',
+        phone: rider.phone,
+        state: rider.state,
+        city: rider.city,
+        vehicleType: rider.vehicleType,
+        vehicleBrand: rider.vehicleModel ?? undefined,
+        plateNumber: rider.plateNo ?? undefined,
+        revenueSharePct: '—',
+        status: rider.provisioningStatus === 'ACTIVE' ? 'APPROVED' : 'UNDER_REVIEW',
+        availability: rider.activity === 'online',
+        totalOrdersPicked: rider._count.assignments,
+        createdAt: new Date(rider.createdAt),
+        external: true,
+      }))
+      .filter((rider) => !status || status === 'ALL' || rider.status === status)
+      .filter((rider) => !search || `${rider.firstName} ${rider.lastName} ${rider.email} ${rider.phone}`.toLowerCase().includes(search));
+    const combined = [...local, ...external].sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
+    const start = (query.page - 1) * query.pageSize;
+    const items = combined.slice(start, start + query.pageSize);
+    const online = combined.filter((row) => row.status === 'APPROVED' && row.availability).length;
+    const active = combined.filter((row) => row.status === 'APPROVED' && !row.availability).length;
+    const inactive = combined.filter((row) => ['REJECTED', 'DISABLED'].includes(row.status)).length;
     return {
-      items: rows.map((row) => this.listItem(row)),
-      total,
+      items,
+      total: combined.length,
       page: query.page,
       pageSize: query.pageSize,
-      stats: { online, active, inactive, total: all },
+      stats: { online, active, inactive, total: combined.length },
     };
   }
 

@@ -9,6 +9,7 @@ function service(db: object, audit: object = { record: vi.fn() }) {
     {} as never,
     {} as never,
     {} as never,
+    {} as never,
   );
 }
 
