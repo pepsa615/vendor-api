@@ -32,9 +32,14 @@ const escapePdf = (value: string) =>
 export class TransactionReceiptService {
   svg(receipt: ReceiptTransaction) {
     const status = receipt.status.replaceAll('_', ' ').toUpperCase();
+    const counterpartyLabel =
+      receipt.direction.toLowerCase() === 'credit' ||
+      receipt.type.toLowerCase() === 'deposit'
+        ? 'Depositor / sending bank'
+        : 'Recipient / receiving bank';
     const rows = [
       ['Transaction type', receipt.type],
-      ['Recipient / destination', receipt.recipient],
+      [counterpartyLabel, receipt.recipient],
       ['Narration', receipt.narration],
       ['Transaction ID', receipt.transactionId],
       ['Provider reference', receipt.providerReference],
@@ -98,9 +103,14 @@ export class TransactionReceiptService {
     text(52, 650, 13, receipt.status.replaceAll('_', ' ').toUpperCase(), true);
     text(52, 610, 28, `NGN ${receipt.total}`, true);
     commands.push('0.88 0.89 0.91 RG 52 586 m 543 586 l S');
+    const counterpartyLabel =
+      receipt.direction.toLowerCase() === 'credit' ||
+      receipt.type.toLowerCase() === 'deposit'
+        ? 'Depositor / sending bank'
+        : 'Recipient / receiving bank';
     const rows = [
       ['Transaction type', receipt.type],
-      ['Recipient / destination', receipt.recipient],
+      [counterpartyLabel, receipt.recipient],
       ['Narration', receipt.narration],
       ['Transaction ID', receipt.transactionId],
       ['Provider reference', receipt.providerReference],

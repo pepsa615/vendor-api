@@ -223,12 +223,13 @@ export class PricingService {
     const interstate = bothInLagos
       ? route!.distanceMetres > 100_000
       : !sameState || pickup.normalizedCity !== delivery.normalizedCity;
+    Object.assign(pricingInput, {
+      deliveryType: interstate ? 'interstate' : 'last_mile',
+    });
     if (interstate) {
       const external = await this.bas.quoteInterstate({
         pickup,
         delivery,
-        sender: input.sender,
-        receiver: input.receiver,
         category: input.orderType,
         handling: input.handling,
         declaredValue: input.declaredValue,

@@ -41,13 +41,31 @@ const assertQuoteMatchesParcel = (
   quote: { pricingInput: unknown },
   input: CreateVendorOrderDto,
 ) => {
+  const expected = pricingInputFor(input);
+  const stored = quote.pricingInput as Record<string, unknown> | null;
   if (
-    quote.pricingInput &&
-    JSON.stringify(quote.pricingInput) !==
-      JSON.stringify(pricingInputFor(input))
+    stored &&
+    Object.entries(expected).some(([key, value]) => stored[key] !== value)
   )
     throw new ConflictException(
       'Parcel details changed after pricing; request a new quote',
+    );
+};
+
+const assertQuoteMatchesRoute = (
+  quote: { pickup: unknown; delivery: unknown },
+  locations: { pickup: { placeId: string }; delivery: { placeId: string } },
+) => {
+  const pickup = quote.pickup as { placeId?: string } | null;
+  const delivery = quote.delivery as { placeId?: string } | null;
+  if (
+    !pickup?.placeId ||
+    !delivery?.placeId ||
+    pickup.placeId !== locations.pickup.placeId ||
+    delivery.placeId !== locations.delivery.placeId
+  )
+    throw new ConflictException(
+      'Route changed after pricing; request a new quote',
     );
 };
 
@@ -202,6 +220,7 @@ export class OrdersService {
       throw new ConflictException('Quote is invalid or expired');
     if (quote) assertQuoteMatchesParcel(quote, input);
     const locations = await this.resolveLocations(input);
+    if (quote) assertQuoteMatchesRoute(quote, locations);
     const order = await this.db.$transaction(async (tx) => {
       const resolveCustomer = async (
         id: string | undefined,
@@ -405,6 +424,7 @@ export class OrdersService {
       idempotencyKey: key,
     });
     const locations = await this.resolveLocations(input);
+    assertQuoteMatchesRoute(quote, locations);
     const order = await this.db.$transaction(async (tx) => {
       const created = await tx.order.create({
         data: {

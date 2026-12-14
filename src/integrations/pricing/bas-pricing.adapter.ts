@@ -1,12 +1,9 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'node:crypto';
 
 export type BasInterstateQuoteInput = {
   pickup: object;
   delivery: object;
-  sender: { name: string; phone: string; email?: string };
-  receiver: { name: string; phone: string; email?: string };
   category: string;
   handling: string;
   declaredValue: number;
@@ -37,34 +34,29 @@ export class BasPricingAdapter {
     const base = this.required('BAS_API_URL');
     const token = await this.accessToken(base);
     const category = BAS_CATEGORIES[input.category] ?? input.category;
-    const response = await fetch(`${base}/v1/orders/quote`, {
+    const pickup = input.pickup as Record<string, unknown>;
+    const delivery = input.delivery as Record<string, unknown>;
+    const response = await fetch(`${base}/v1/pricing/quotes`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
-        clientReferenceId: `VENDOR-${randomUUID()}`,
         deliveryType: 'interstate',
-        interstateServiceType: 'standard_package',
-        pickup: { ...input.pickup, country: 'NG', contact: input.sender },
-        delivery: { ...input.delivery, country: 'NG', contact: input.receiver },
-        interstateItem: {
-          name: category,
-          value: input.declaredValue,
-          weightKg: input.weightKg,
-          description: input.description,
-          quantity: input.quantity,
-        },
-        parcel: {
+        originState: String(pickup.state ?? ''),
+        destinationState: String(delivery.state ?? ''),
+        originCity: String(pickup.city ?? ''),
+        destinationCity: String(delivery.city ?? ''),
+        weightKg: input.weightKg,
+        metadata: {
+          source: 'vendor',
           category,
-          description: input.description,
-          weightKg: input.weightKg,
+          handling: input.handling,
+          declaredValue: input.declaredValue,
           dimensionsCm: input.dimensionsCm,
           quantity: input.quantity,
-          declaredValue: input.declaredValue,
-          handling: input.handling,
-          inspectionConsent: true,
+          description: input.description,
         },
       }),
     });
@@ -86,9 +78,22 @@ export class BasPricingAdapter {
       externalReference: String(data.id),
       amountMinor: Math.round(Number(data.quotedAmount) * 100),
       currency: String(data.currency ?? 'NGN'),
-      distanceMetres: Math.round(Number(data.distanceKm ?? 0) * 1000),
-      durationSeconds: Math.round(Number(data.durationSeconds ?? 0)),
-      expiresAt: new Date(Date.now() + 15 * 60_000),
+      distanceMetres: Math.round(
+        Number(
+          (data.breakdown as Record<string, unknown> | undefined)?.distanceKm ??
+            data.distanceKm ??
+            0,
+        ) * 1000,
+      ),
+      durationSeconds: Math.round(
+        Number(
+          (data.breakdown as Record<string, unknown> | undefined)
+            ?.durationSeconds ??
+            data.durationSeconds ??
+            0,
+        ),
+      ),
+      expiresAt: new Date(String(data.expiresAt ?? Date.now() + 15 * 60_000)),
     };
   }
 

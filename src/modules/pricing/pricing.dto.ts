@@ -35,17 +35,9 @@ export class UpdatePricingDto {
   tiers: DiscountTierDto[];
 }
 
-export class QuoteContactDto {
-  @IsString() @MaxLength(120) name: string;
-  @IsString() @MaxLength(24) phone: string;
-  @IsOptional() @IsString() email?: string;
-}
-
 export class CreateQuoteDto {
   @ValidateNested() @Type(() => AddressDto) pickup: AddressDto;
   @ValidateNested() @Type(() => AddressDto) delivery: AddressDto;
-  @ValidateNested() @Type(() => QuoteContactDto) sender: QuoteContactDto;
-  @ValidateNested() @Type(() => QuoteContactDto) receiver: QuoteContactDto;
   @IsString() orderType: string;
   @IsString() handling: string;
   @IsNumber() @Min(0) declaredValue: number;
