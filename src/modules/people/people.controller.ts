@@ -9,6 +9,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -17,7 +18,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsOptional, IsString, MinLength } from 'class-validator';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import type { AuthenticatedActor } from '../../integrations/iam/authenticated-actor.js';
 import { IamAuthGuard } from '../../integrations/iam/iam-auth.guard.js';
 import { PermissionGuard } from '../../integrations/iam/permission.guard.js';
@@ -102,6 +103,21 @@ export class DispatchersController {
   @RequirePermission('people.dispatchers.read')
   list(@Req() req: ActorRequest, @Query() query: PeopleListQueryDto) {
     return this.people.dispatchers(req.actor.tenantId, query);
+  }
+
+  @Get('export.csv')
+  @RequirePermission('people.dispatchers.read')
+  async exportCsv(
+    @Req() req: ActorRequest,
+    @Query() query: PeopleListQueryDto,
+    @Res() res: Response,
+  ) {
+    const csv = await this.people.dispatchersCsv(req.actor.tenantId, query);
+    res
+      .status(200)
+      .setHeader('Content-Type', 'text/csv; charset=utf-8')
+      .setHeader('Content-Disposition', 'attachment; filename="vendor-directory.csv"')
+      .send(csv);
   }
 
   @Post()

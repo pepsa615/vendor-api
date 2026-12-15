@@ -168,6 +168,25 @@ export class PeopleService {
     };
   }
 
+  async dispatchersCsv(tenantId: string, query: PeopleListQueryDto) {
+    const result = await this.dispatchers(tenantId, {
+      ...query,
+      page: 1,
+      pageSize: 100,
+    });
+    const escape = (value: unknown) => {
+      const text = value == null ? '' : String(value);
+      return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    };
+    const headers = ['Name', 'Phone', 'Email', 'State', 'City', 'Vehicle', 'Plate number', 'Status', 'Availability', 'Orders'];
+    const rows = result.items.map((item) => [
+      `${item.firstName} ${item.lastName}`.trim(), item.phone, item.email,
+      item.state, item.city, item.vehicleType, item.plateNumber,
+      item.status, item.availability ? 'ONLINE' : 'OFFLINE', item.totalOrdersPicked,
+    ]);
+    return [headers, ...rows].map((row) => row.map(escape).join(',')).join('\n') + '\n';
+  }
+
   async createDispatcher(
     tenantId: string,
     actorId: string,
