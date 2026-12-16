@@ -221,7 +221,56 @@ export class PeopleService {
         latestRevision: { include: { documents: true } },
       },
     });
-    if (!row) throw new NotFoundException('Dispatcher not found');
+    if (!row) {
+      // Imported riders live in the Rider service until a vendor edits and
+      // submits their first local revision. Resolve them here so the vendor
+      // detail route works for the imported fleet instead of returning a
+      // misleading "could not be loaded" state.
+      const rider = (await this.riders.vendorRiders(tenantId).catch(() => []))
+        .find((item) => item.id === id || item.externalDispatcherId === id);
+      if (!rider) throw new NotFoundException('Dispatcher not found');
+      const parts = rider.name.trim().split(/\s+/);
+      const revision = {
+        id: `imported-${rider.id}`,
+        dispatcherId: rider.id,
+        version: 1,
+        status: rider.provisioningStatus === 'ACTIVE' ? 'APPROVED' : 'DRAFT',
+        firstName: rider.fname ?? parts[0] ?? 'Rider',
+        lastName: rider.lname ?? (parts.slice(1).join(' ') || 'Rider'),
+        email: rider.email ?? '',
+        phone: rider.phone,
+        dateOfBirth: new Date(0),
+        gender: 'OTHER',
+        identityType: 'NIN',
+        homeAddress: '',
+        state: rider.state,
+        city: rider.city,
+        engagementType: 'CONTRACTOR',
+        vehicleType: rider.vehicleType,
+        vehicleBrand: rider.vehicleModel,
+        plateNumber: rider.plateNo,
+        vehicleRegistrationDate: new Date(0),
+        guarantorName: '',
+        guarantorPhone: '',
+        guarantorEmail: null,
+        guarantorAddress: '',
+        revenueSharePct: '0',
+        documents: [],
+      };
+      return {
+        id: rider.id,
+        tenantId,
+        status: revision.status,
+        availability: rider.activity === 'online',
+        createdAt: new Date(rider.createdAt),
+        approvedRevision: null,
+        latestRevision: this.safeRevision(revision),
+        external: true,
+        selfieUrl: null,
+        riderOnline: rider.activity === 'online',
+        riderLocationObservedAt: null,
+      };
+    }
     const safe = this.safeDispatcher(row);
     const phone = this.dispatcherPhone(row);
     const rider = phone ? await this.riders.lookupByPhone(phone) : null;
