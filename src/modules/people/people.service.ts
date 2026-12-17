@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '../../generated/prisma/client.js';
 import { AuditService } from '../../common/audit/audit.service.js';
 import { encryptSensitive, sha256 } from '../../common/security/crypto.js';
@@ -324,13 +324,65 @@ export class PeopleService {
     id: string,
     input: UpdateDispatcherDto,
   ) {
-    const dispatcher = await this.db.dispatcher.findFirst({
+    let dispatcher = await this.db.dispatcher.findFirst({
       where: { id, tenantId },
       include: {
         latestRevision: { include: { documents: true } },
         approvedRevision: true,
       },
     });
+    // Imported riders initially exist only in the Rider service. Materialize a
+    // draft Vendor dispatcher on first edit so the vendor can complete KYC and
+    // submit it for review instead of receiving "Dispatcher not found".
+    if (!dispatcher) {
+      const imported = (await this.riders.vendorRiders(tenantId).catch(() => []))
+        .find((rider) => rider.id === id || rider.externalDispatcherId === id);
+      if (imported) {
+        const parts = imported.name.trim().split(/\s+/);
+        const firstName = imported.fname ?? parts[0] ?? 'Rider';
+        const lastName = imported.lname ?? (parts.slice(1).join(' ') || 'Rider');
+        const dispatcherId = imported.externalDispatcherId ?? imported.id;
+        const created = await this.db.dispatcher.create({ data: { id: dispatcherId, tenantId, status: 'DRAFT' } });
+        const draft = await this.db.dispatcherRevision.create({
+          data: {
+                dispatcherId,
+                version: 1,
+                status: 'DRAFT' as const,
+                firstName,
+                lastName,
+                email: imported.email ?? `pending-${imported.id}@pending.pepsa.co`,
+                phone: imported.phone,
+                dateOfBirth: new Date('2000-01-01'),
+                gender: 'OTHER',
+                identityType: 'NIN',
+                encryptedIdentityNo: encryptSensitive(randomUUID()),
+                identityFingerprint: sha256(randomUUID()),
+                homeAddress: 'Pending KYC address',
+                state: imported.state || 'Pending',
+                city: imported.city || 'Pending',
+                termsAcceptedAt: new Date(),
+                engagementType: 'CONTRACTOR',
+                vehicleType: imported.vehicleType || 'MOTORCYCLE',
+                vehicleBrand: imported.vehicleModel,
+                plateNumber: imported.plateNo,
+                vehicleRegistrationDate: new Date('2000-01-01'),
+                guarantorName: 'Pending KYC guarantor',
+                guarantorPhone: imported.phone,
+                guarantorAddress: 'Pending KYC address',
+                revenueSharePct: new Prisma.Decimal(0),
+          },
+        });
+        await this.db.dispatcher.update({ where: { id: dispatcherId }, data: { latestRevisionId: draft.id } });
+        dispatcher = await this.db.dispatcher.findFirst({
+          where: { id: created.id, tenantId },
+          include: {
+            latestRevision: { include: { documents: true } },
+            approvedRevision: true,
+          },
+        });
+        if (dispatcher) id = dispatcher.id;
+      }
+    }
     if (!dispatcher?.latestRevision)
       throw new NotFoundException('Dispatcher not found');
     if (dispatcher.status === 'DISABLED')
