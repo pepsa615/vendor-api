@@ -44,14 +44,14 @@ export class CreateVendorOrderDto {
     'OVERSIZE',
   ])
   handling: string;
-  @IsNumber() @Min(0) declaredValue: number;
-  @IsNumber() @Min(0.1) @Max(1000) lengthCm: number;
-  @IsNumber() @Min(0.1) @Max(1000) widthCm: number;
-  @IsNumber() @Min(0.1) @Max(1000) heightCm: number;
-  @IsNumber() @Min(0.01) weightKg: number;
+  @IsOptional() @IsNumber() @Min(0) declaredValue?: number;
+  @IsOptional() @IsNumber() @Min(0.1) @Max(1000) lengthCm?: number;
+  @IsOptional() @IsNumber() @Min(0.1) @Max(1000) widthCm?: number;
+  @IsOptional() @IsNumber() @Min(0.1) @Max(1000) heightCm?: number;
+  @IsOptional() @IsNumber() @Min(0.01) weightKg?: number;
   @IsInt() @Min(1) @Max(1000) quantity: number;
   @IsIn([true]) inspectionConsent: true;
-  @IsString() @MaxLength(500) itemDescription: string;
+  @IsOptional() @IsString() @MaxLength(500) itemDescription?: string;
   @IsIn(['INSTANT', 'SCHEDULED']) deliveryStatus: string;
   @IsOptional() @IsDateString() scheduledStart?: string;
   @IsOptional() @IsDateString() scheduledEnd?: string;

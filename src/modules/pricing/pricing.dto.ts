@@ -40,14 +40,14 @@ export class CreateQuoteDto {
   @ValidateNested() @Type(() => AddressDto) delivery: AddressDto;
   @IsString() orderType: string;
   @IsString() handling: string;
-  @IsNumber() @Min(0) declaredValue: number;
-  @IsNumber() @Min(0.1) lengthCm: number;
-  @IsNumber() @Min(0.1) widthCm: number;
-  @IsNumber() @Min(0.1) heightCm: number;
-  @IsNumber() @Min(0.01) weightKg: number;
+  @IsOptional() @IsNumber() @Min(0) declaredValue?: number;
+  @IsOptional() @IsNumber() @Min(0.1) lengthCm?: number;
+  @IsOptional() @IsNumber() @Min(0.1) widthCm?: number;
+  @IsOptional() @IsNumber() @Min(0.1) heightCm?: number;
+  @IsOptional() @IsNumber() @Min(0.01) weightKg?: number;
   @IsInt() @Min(1) quantity: number;
   @IsBoolean() inspectionConsent: boolean;
-  @IsString() @MaxLength(500) itemDescription: string;
+  @IsOptional() @IsString() @MaxLength(500) itemDescription?: string;
   @IsOptional()
   @IsIn([
     'bicycle',

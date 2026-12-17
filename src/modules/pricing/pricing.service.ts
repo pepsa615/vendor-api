@@ -17,7 +17,9 @@ export class PricingService {
     private readonly db: PrismaService,
     private readonly maps: MapsService,
     private readonly audit: AuditService,
-    private readonly bas: BasPricingAdapter,
+    // Kept injectable for module/test compatibility; vendor pricing does not
+    // call BAS for vendor-created orders.
+    private readonly _bas: BasPricingAdapter,
   ) {}
 
   async current(tenantId: string) {
@@ -217,51 +219,15 @@ export class PricingService {
       normalizeRegion(delivery.normalizedState);
     const bothInLagos =
       sameState && normalizeRegion(pickup.normalizedState) === 'lagos';
-    let route = bothInLagos
-      ? await this.maps.distance(pickup, delivery)
-      : undefined;
+    // Vendor pricing is authoritative for vendor-created orders and runway
+    // dispatches. BAS is reserved for BAS-owned pricing flows.
+    const route = await this.maps.distance(pickup, delivery);
     const interstate = bothInLagos
       ? route!.distanceMetres > 100_000
       : !sameState || pickup.normalizedCity !== delivery.normalizedCity;
     Object.assign(pricingInput, {
       deliveryType: interstate ? 'interstate' : 'last_mile',
     });
-    if (interstate) {
-      const external = await this.bas.quoteInterstate({
-        pickup,
-        delivery,
-        category: input.orderType,
-        handling: input.handling,
-        declaredValue: input.declaredValue,
-        weightKg: input.weightKg,
-        dimensionsCm: {
-          length: input.lengthCm,
-          width: input.widthCm,
-          height: input.heightCm,
-        },
-        quantity: input.quantity,
-        description: input.itemDescription,
-      });
-      return this.db.pricingQuote.create({
-        data: {
-          tenantId,
-          pricingSettingId: setting.id,
-          publicReference: `Q-${randomBytes(8).toString('hex').toUpperCase()}`,
-          pickup: pickup as any,
-          delivery: delivery as any,
-          pricingInput,
-          distanceMetres: external.distanceMetres,
-          durationSeconds: external.durationSeconds,
-          pricePerKmMinor: 0,
-          discountBps: 0,
-          baseAmountMinor: external.amountMinor,
-          finalAmountMinor: external.amountMinor,
-          currency: external.currency,
-          expiresAt: external.expiresAt,
-        },
-      });
-    }
-    route ??= await this.maps.distance(pickup, delivery);
     const tier = this.tierForDistance(route.distanceMetres, setting.tiers);
     if (!tier)
       throw new BadRequestException(

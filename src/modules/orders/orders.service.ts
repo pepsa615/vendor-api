@@ -163,7 +163,7 @@ export class OrdersService {
       handling: input.handling,
       parcelMetadata: {
         category: input.orderType,
-        description: input.itemDescription,
+        description: input.itemDescription ?? 'Parcel',
         handling: input.handling,
         declaredValue: input.declaredValue,
         dimensionsCm: {
@@ -175,7 +175,7 @@ export class OrdersService {
         quantity: input.quantity,
         inspectionConsent: input.inspectionConsent,
       } as any,
-      itemDescription: input.itemDescription,
+      itemDescription: input.itemDescription?.trim() || 'Parcel',
       deliveryStatus: input.deliveryStatus,
       scheduledStart: input.scheduledStart
         ? new Date(input.scheduledStart)

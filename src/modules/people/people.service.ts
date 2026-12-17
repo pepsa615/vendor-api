@@ -230,9 +230,13 @@ export class PeopleService {
         .find((item) => item.id === id || item.externalDispatcherId === id);
       if (!rider) throw new NotFoundException('Dispatcher not found');
       const parts = rider.name.trim().split(/\s+/);
+      // Use the vendor-side dispatcher identity when one exists. The rider
+      // user id is not the provisioning/dispatcher id and PATCHing with it
+      // previously guaranteed a "Dispatcher not found" response.
+      const dispatcherId = rider.externalDispatcherId ?? rider.id;
       const revision = {
         id: `imported-${rider.id}`,
-        dispatcherId: rider.id,
+        dispatcherId,
         version: 1,
         status: rider.provisioningStatus === 'ACTIVE' ? 'APPROVED' : 'DRAFT',
         firstName: rider.fname ?? parts[0] ?? 'Rider',
@@ -258,7 +262,7 @@ export class PeopleService {
         documents: [],
       };
       return {
-        id: rider.id,
+        id: dispatcherId,
         tenantId,
         status: revision.status,
         availability: rider.activity === 'online',
