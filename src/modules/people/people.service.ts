@@ -27,6 +27,7 @@ const requiredDocuments = [
 ] as const;
 const motorized = new Set([
   'MOTORCYCLE',
+  'CAR',
   'TRICYCLE',
   'VAN',
   'TRUCK',

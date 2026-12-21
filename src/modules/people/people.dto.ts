@@ -21,6 +21,7 @@ export const vehicleTypes = [
   'FOOT',
   'BICYCLE',
   'MOTORCYCLE',
+  'CAR',
   'TRICYCLE',
   'VAN',
   'TRUCK',
