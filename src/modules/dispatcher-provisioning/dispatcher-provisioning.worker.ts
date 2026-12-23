@@ -36,8 +36,17 @@ export class DispatcherProvisioningWorker
     await Promise.all(
       due.map(({ id }) => this.service.process(id).catch(() => undefined)),
     );
+    // Sync wallet truth for every dispatcher with a rider account, not
+    // just ACTIVE ones: pending/manual cases may have been healed in
+    // rider-backend (admin retry, backfill), and legacy ACTIVE rows may
+    // have no Pepsa Pay wallet at all.
     const active = await this.db.dispatcher.findMany({
-      where: { riderProvisioningStatus: 'ACTIVE', riderUserId: { not: null } },
+      where: {
+        riderProvisioningStatus: {
+          in: ['ACTIVE', 'PENDING', 'FAILED_RETRYABLE', 'MANUAL_REVIEW'],
+        },
+        riderUserId: { not: null },
+      },
       select: { id: true },
       orderBy: { riderLastSyncedAt: { sort: 'asc', nulls: 'first' } },
       take: 20,

@@ -326,3 +326,9 @@ Append entries; never rewrite historical evidence.
 - Payment dates of birth are normalized to the documented `YYYY-MM-DD` calendar-date contract.
 - Imported owners now receive their safe existing name, phone, and business identity in the onboarding draft after password recovery; sensitive KYC values remain intentionally blank.
 - Verification: all 25 unit files / 77 tests, TypeScript typecheck, and lint passed.
+
+## 2026-12-23 — Dispatcher wallet provisioning truthfulness
+
+- Dispatcher/saga provisioning status is now ACTIVE only when the rider's Pepsa Pay wallet job is ACTIVE. Rider creation alone previously masked missing or parked wallet jobs; non-active wallet states keep the saga retryable (re-processing replays rider provisioning, which heals the wallet job in rider-backend) and the dispatcher PENDING with a wallet error code, escalating to MANUAL_REVIEW on wallet manual review or after the wait cap.
+- Account-status sync now runs for pending/retryable/manual dispatchers as well as active ones, surfaces wallet error/sync fields in the provisioning list, and heals legacy ACTIVE sagas whose wallet never provisioned (and closes sagas whose wallet became active via rider-backend admin retry/backfill).
+- Verification: `pnpm test` 27 files / 85 tests passed (including new dispatcher-provisioning wallet-truthfulness specs), `pnpm lint` clean, `pnpm boundaries:check` and `pnpm docs:check` passed, `pnpm contracts:production:check` passed. `pnpm verify` could not complete on the VM because Prisma engine download (binaries.prisma.sh) is unreachable there, so `prisma:validate`/`prisma:generate`, full typecheck and build remain to be confirmed in CI/Sandbox; typecheck with a local generated-client stub showed no errors in the touched modules beyond pre-existing stub artefacts.

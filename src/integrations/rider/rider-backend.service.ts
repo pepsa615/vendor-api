@@ -48,12 +48,22 @@ export type ProvisionRiderInput = {
   nokAddress?: string;
 };
 
+export type RiderWalletProvisioning = {
+  /** Wallet job status in rider-backend: PENDING | PROCESSING | ACTIVE |
+   * RETRYABLE_FAILED | UNKNOWN | MANUAL_REVIEW. */
+  status: string;
+  walletId: string | null;
+  accountNumber: string | null;
+  lastErrorCode: string | null;
+};
+
 export type ProvisionRiderResult = {
   riderId: string;
   externalDispatcherId: string;
   status: string;
   created: boolean;
   activationDeliveryStatus: string;
+  wallet?: RiderWalletProvisioning;
   createdAt: string | null;
   updatedAt: string | null;
 };
@@ -64,6 +74,10 @@ export type RiderProvisioningState = {
   provisioningStatus: string;
   onboardingStatus: string;
   activity: string;
+  wallet?: RiderWalletProvisioning & {
+    providerStatus?: string | null;
+    attempts?: number;
+  };
   updatedAt: string | null;
 };
 
