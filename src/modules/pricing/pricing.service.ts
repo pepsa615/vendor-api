@@ -214,8 +214,8 @@ export class PricingService {
     };
     const basQuote = interstate
       ? await this.bas.quoteInterstate({
-          pickup: { city: pickup.city, state: pickup.state },
-          delivery: { city: delivery.city, state: delivery.state },
+          pickup: { city: input.pickup.city, state: input.pickup.state },
+          delivery: { city: input.delivery.city, state: input.delivery.state },
           category: input.orderType,
           handling: input.handling,
           declaredValue: input.declaredValue ?? 0,
