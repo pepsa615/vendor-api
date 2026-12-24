@@ -344,7 +344,7 @@ model DiscountTier {
 model PricingQuote {
   id               String         @id @default(uuid()) @db.Uuid
   tenantId         String         @db.Uuid
-  pricingSettingId String         @db.Uuid
+  pricingSettingId String?        @db.Uuid
   publicReference  String         @unique
   pickup           Json
   delivery         Json
@@ -360,7 +360,7 @@ model PricingQuote {
   consumedAt       DateTime?
   createdAt        DateTime       @default(now())
   vendor           Vendor         @relation(fields: [tenantId], references: [id], onDelete: Restrict)
-  pricingSetting   PricingSetting @relation(fields: [pricingSettingId], references: [id], onDelete: Restrict)
+  pricingSetting   PricingSetting? @relation(fields: [pricingSettingId], references: [id], onDelete: Restrict)
   order            Order?
 
   @@index([tenantId, expiresAt])

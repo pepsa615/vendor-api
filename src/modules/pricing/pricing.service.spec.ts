@@ -43,3 +43,93 @@ describe('PricingService tier policy', () => {
     expect(service.tierForDistance(25_001, tiers)).toBeUndefined();
   });
 });
+
+describe('PricingService BAS generic book', () => {
+  const address = (city: string, state: string) => ({
+    address: '1 Street',
+    normalizedAddress: '1 Street, Nigeria',
+    city,
+    state,
+    normalizedCity: city.toLowerCase(),
+    normalizedState: state.toLowerCase(),
+    landmark: undefined,
+  });
+  function build(bas: any) {
+    const created: any[] = [];
+    const db = {
+      pricingQuote: {
+        create: async ({ data }: any) => {
+          created.push(data);
+          return { id: 'quote-1', ...data };
+        },
+      },
+    };
+    const maps = {
+      resolveAddress: async (input: any) => address(input.city, input.state),
+      distance: async () => ({ distanceMetres: 12000, durationSeconds: 1800 }),
+    };
+    return {
+      service: new PricingService(db as never, maps as never, {} as never, bas),
+      created,
+    };
+  }
+  const input = {
+    pickup: { address: 'a', city: 'Ibadan', state: 'Oyo', country: 'NG' },
+    delivery: { address: 'b', city: 'Lagos', state: 'Lagos', country: 'NG' },
+    orderType: 'mail_parcel',
+    handling: 'GENERAL',
+    declaredValue: 0,
+    weightKg: 1,
+    quantity: 1,
+    inspectionConsent: true,
+  } as never;
+
+  it('prices interstate quotes from BAS with no per-tenant setting', async () => {
+    const bas = {
+      quoteInterstate: async () => ({
+        externalReference: 'bas-q',
+        amountMinor: 540000,
+        currency: 'NGN',
+        distanceMetres: 0,
+        durationSeconds: 0,
+        expiresAt: new Date(),
+      }),
+      quoteLastMile: async () => {
+        throw new Error('must not be called');
+      },
+    };
+    const { service, created } = build(bas);
+    const quote: any = await service.quoteForTenant('tenant-1', input);
+    expect(quote.finalAmountMinor).toBe(540000);
+    expect(created[0].pricingSettingId).toBeNull();
+    expect(created[0].pricingInput.pricingSource).toBe('bas');
+  });
+
+  it('prices same-city quotes as BAS last-mile, default motorcycle', async () => {
+    let seen: any;
+    const bas = {
+      quoteInterstate: async () => {
+        throw new Error('must not be called');
+      },
+      quoteLastMile: async (value: any) => {
+        seen = value;
+        return {
+          externalReference: 'bas-lm',
+          amountMinor: 250000,
+          currency: 'NGN',
+          distanceMetres: 9000,
+          durationSeconds: 1200,
+          expiresAt: new Date(),
+        };
+      },
+    };
+    const { service } = build(bas);
+    const quote: any = await service.quoteForTenant('tenant-1', {
+      ...(input as object),
+      pickup: { address: 'a', city: 'Ikeja', state: 'Lagos', country: 'NG' },
+      delivery: { address: 'b', city: 'Ikeja', state: 'Lagos', country: 'NG' },
+    } as never);
+    expect(quote.finalAmountMinor).toBe(250000);
+    expect(seen.mobilityMethod).toBe('motorcycle');
+  });
+});

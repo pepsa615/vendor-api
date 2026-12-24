@@ -1,4 +1,8 @@
-import { Injectable, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
 export type BasInterstateQuoteInput = {
@@ -11,6 +15,31 @@ export type BasInterstateQuoteInput = {
   dimensionsCm: { length: number; width: number; height: number };
   quantity: number;
   description: string;
+  interstateServiceType?: string;
+};
+
+export type BasAddress = {
+  address: string;
+  city: string;
+  state: string;
+  country?: string;
+  landmark?: string;
+  postalCode?: string;
+};
+
+export type BasLastMileQuoteInput = {
+  pickup: BasAddress;
+  delivery: BasAddress;
+  mobilityMethod: string;
+};
+
+export type BasQuote = {
+  externalReference: string;
+  amountMinor: number;
+  currency: string;
+  distanceMetres: number;
+  durationSeconds: number;
+  expiresAt: Date;
 };
 
 type Token = { value: string; expiresAt: number };
@@ -30,68 +59,97 @@ export class BasPricingAdapter {
 
   constructor(private readonly config: ConfigService) {}
 
-  async quoteInterstate(input: BasInterstateQuoteInput) {
-    const base = this.required('BAS_API_URL');
-    const token = await this.accessToken(base);
+  async quoteInterstate(input: BasInterstateQuoteInput): Promise<BasQuote> {
     const category = BAS_CATEGORIES[input.category] ?? input.category;
     const pickup = input.pickup as Record<string, unknown>;
     const delivery = input.delivery as Record<string, unknown>;
-    const response = await fetch(`${base}/v1/pricing/quotes`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
+    return this.postQuote({
+      deliveryType: 'interstate',
+      originState: String(pickup.state ?? ''),
+      destinationState: String(delivery.state ?? ''),
+      originCity: String(pickup.city ?? ''),
+      destinationCity: String(delivery.city ?? ''),
+      weightKg: input.weightKg,
+      orderType: category,
+      declaredValue: input.declaredValue,
+      interstateServiceType: input.interstateServiceType ?? 'standard_package',
+      metadata: {
+        source: 'vendor',
+        category,
+        handling: input.handling,
+        declaredValue: input.declaredValue,
+        dimensionsCm: input.dimensionsCm,
+        quantity: input.quantity,
+        description: input.description,
       },
-      body: JSON.stringify({
-        deliveryType: 'interstate',
-        originState: String(pickup.state ?? ''),
-        destinationState: String(delivery.state ?? ''),
-        originCity: String(pickup.city ?? ''),
-        destinationCity: String(delivery.city ?? ''),
-        weightKg: input.weightKg,
-        metadata: {
-          source: 'vendor',
-          category,
-          handling: input.handling,
-          declaredValue: input.declaredValue,
-          dimensionsCm: input.dimensionsCm,
-          quantity: input.quantity,
-          description: input.description,
-        },
-      }),
     });
+  }
+
+  async quoteLastMile(input: BasLastMileQuoteInput): Promise<BasQuote> {
+    const address = (value: BasAddress) => ({
+      address: value.address,
+      city: value.city,
+      state: value.state,
+      country: value.country ?? 'Nigeria',
+      ...(value.landmark ? { landmark: value.landmark } : {}),
+      ...(value.postalCode ? { postalCode: value.postalCode } : {}),
+    });
+    return this.postQuote({
+      deliveryType: 'last_mile',
+      origin: address(input.pickup),
+      destination: address(input.delivery),
+      mobilityMethod: input.mobilityMethod,
+      metadata: { source: 'vendor' },
+    });
+  }
+
+  private async postQuote(body: Record<string, unknown>): Promise<BasQuote> {
+    const base = this.required('BAS_API_URL');
+    const token = await this.accessToken(base);
+    let response: Response;
+    try {
+      response = await fetch(`${base}/v1/pricing/quotes`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new ServiceUnavailableException(
+        'Pricing service is unavailable. Please try again shortly.',
+      );
+    }
     const payload = (await response.json().catch(() => ({}))) as {
       data?: Record<string, unknown>;
       message?: string;
+      error?: { code?: string; message?: string };
     };
-    if (!response.ok)
+    if (!response.ok) {
+      const message = payload.error?.message ?? payload.message;
+      // BAS 4xx carries a specific, client-safe reason (route unavailable,
+      // unpriced state, unoffered service type): surface it, do not mask
+      // it as an outage and never fall back to another price book.
+      if (response.status >= 400 && response.status < 500 && message)
+        throw new BadRequestException(message);
       throw new ServiceUnavailableException(
-        payload.message ||
-          `BAS rejected the interstate quote (${response.status})`,
+        'Pricing service is unavailable. Please try again shortly.',
       );
+    }
     const data = payload.data;
     if (!data?.id || !Number.isFinite(Number(data.quotedAmount)))
-      throw new ServiceUnavailableException(
-        'BAS returned an invalid interstate quote',
-      );
+      throw new ServiceUnavailableException('BAS returned an invalid quote');
+    const breakdown = data.breakdown as Record<string, unknown> | undefined;
     return {
       externalReference: String(data.id),
       amountMinor: Math.round(Number(data.quotedAmount) * 100),
       currency: String(data.currency ?? 'NGN'),
       distanceMetres: Math.round(
-        Number(
-          (data.breakdown as Record<string, unknown> | undefined)?.distanceKm ??
-            data.distanceKm ??
-            0,
-        ) * 1000,
+        Number(breakdown?.distanceKm ?? data.distanceKm ?? 0) * 1000,
       ),
       durationSeconds: Math.round(
-        Number(
-          (data.breakdown as Record<string, unknown> | undefined)
-            ?.durationSeconds ??
-            data.durationSeconds ??
-            0,
-        ),
+        Number(breakdown?.durationSeconds ?? data.durationSeconds ?? 0),
       ),
       expiresAt: new Date(String(data.expiresAt ?? Date.now() + 15 * 60_000)),
     };

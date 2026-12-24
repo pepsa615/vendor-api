@@ -17,9 +17,10 @@ export class PricingService {
     private readonly db: PrismaService,
     private readonly maps: MapsService,
     private readonly audit: AuditService,
-    // Kept injectable for module/test compatibility; vendor pricing does not
-    // call BAS for vendor-created orders.
-    private readonly _bas: BasPricingAdapter,
+    // One generic Pepsa price book in BAS serves customer, vendor and
+    // Open Dispatch alike (owner direction 2026-12-24). No per-tenant
+    // fallback: if BAS cannot price it, the quote fails with BAS's reason.
+    private readonly bas: BasPricingAdapter,
   ) {}
 
   async current(tenantId: string) {
@@ -160,55 +161,29 @@ export class PricingService {
     );
   }
 
-  async quoteAmountForDistance(tenantId: string, distanceMetres: number) {
-    const setting = await this.db.pricingSetting.findFirst({
-      where: { tenantId, active: true },
-      include: { tiers: { orderBy: { tierNumber: 'asc' } } },
-      orderBy: { version: 'desc' },
+  /** Open Dispatch (general pool) fare from the generic BAS last-mile book. */
+  async quoteOpenDispatch(input: {
+    pickup: { address: string; city: string; state: string };
+    delivery: { address: string; city: string; state: string };
+    mobilityMethod: string;
+  }) {
+    const quote = await this.bas.quoteLastMile({
+      pickup: input.pickup,
+      delivery: input.delivery,
+      mobilityMethod: input.mobilityMethod,
     });
-    if (!setting)
-      throw new ConflictException('Vendor pricing is not configured');
-    const tier = this.tierForDistance(distanceMetres, setting.tiers);
-    if (!tier)
-      throw new BadRequestException(
-        'Route exceeds the configured delivery range',
-      );
-    const { baseAmountMinor, finalAmountMinor } = this.calculateAmounts(
-      distanceMetres,
-      setting.pricePerKmMinor,
-      tier.discountBps,
-    );
     return {
-      amountMinor: finalAmountMinor,
-      currency: setting.currency,
-      baseAmountMinor,
-      discountBps: tier.discountBps,
-      pricePerKmMinor: setting.pricePerKmMinor,
+      amountMinor: quote.amountMinor,
+      currency: quote.currency,
+      externalReference: quote.externalReference,
     };
   }
 
   async quoteForTenant(tenantId: string, input: CreateQuoteDto) {
-    const setting = await this.db.pricingSetting.findFirst({
-      where: { tenantId, active: true },
-      include: { tiers: { orderBy: { tierNumber: 'asc' } } },
-      orderBy: { version: 'desc' },
-    });
-    if (!setting)
-      throw new ConflictException('Vendor pricing is not configured');
     const [pickup, delivery] = await Promise.all([
       this.maps.resolveAddress(input.pickup),
       this.maps.resolveAddress(input.delivery),
     ]);
-    const pricingInput = {
-      orderType: input.orderType,
-      handling: input.handling,
-      declaredValue: input.declaredValue,
-      lengthCm: input.lengthCm,
-      widthCm: input.widthCm,
-      heightCm: input.heightCm,
-      weightKg: input.weightKg,
-      quantity: input.quantity,
-    };
     const normalizeRegion = (value: string) =>
       value
         .trim()
@@ -219,39 +194,75 @@ export class PricingService {
       normalizeRegion(delivery.normalizedState);
     const bothInLagos =
       sameState && normalizeRegion(pickup.normalizedState) === 'lagos';
-    // Vendor pricing is authoritative for vendor-created orders and runway
-    // dispatches. BAS is reserved for BAS-owned pricing flows.
     const route = await this.maps.distance(pickup, delivery);
     const interstate = bothInLagos
       ? route!.distanceMetres > 100_000
       : !sameState || pickup.normalizedCity !== delivery.normalizedCity;
-    Object.assign(pricingInput, {
+    const pricingInput = {
+      orderType: input.orderType,
+      handling: input.handling,
+      declaredValue: input.declaredValue,
+      lengthCm: input.lengthCm,
+      widthCm: input.widthCm,
+      heightCm: input.heightCm,
+      weightKg: input.weightKg,
+      quantity: input.quantity,
+      mobilityMethod: input.mobilityMethod ?? 'motorcycle',
+      interstateServiceType: input.interstateServiceType ?? 'standard_package',
       deliveryType: interstate ? 'interstate' : 'last_mile',
-    });
-    const tier = this.tierForDistance(route.distanceMetres, setting.tiers);
-    if (!tier)
-      throw new BadRequestException(
-        'Route exceeds the configured delivery range',
-      );
-    const { baseAmountMinor, finalAmountMinor } = this.calculateAmounts(
-      route.distanceMetres,
-      setting.pricePerKmMinor,
-      tier.discountBps,
-    );
+      pricingSource: 'bas',
+    };
+    const basQuote = interstate
+      ? await this.bas.quoteInterstate({
+          pickup: { city: pickup.city, state: pickup.state },
+          delivery: { city: delivery.city, state: delivery.state },
+          category: input.orderType,
+          handling: input.handling,
+          declaredValue: input.declaredValue ?? 0,
+          weightKg: input.weightKg ?? 1,
+          dimensionsCm: {
+            length: input.lengthCm ?? 1,
+            width: input.widthCm ?? 1,
+            height: input.heightCm ?? 1,
+          },
+          quantity: input.quantity,
+          description: input.itemDescription ?? '',
+          interstateServiceType: pricingInput.interstateServiceType,
+        })
+      : await this.bas.quoteLastMile({
+          pickup: {
+            address: pickup.normalizedAddress ?? pickup.address,
+            city: pickup.city,
+            state: pickup.state,
+            landmark: pickup.landmark,
+          },
+          delivery: {
+            address: delivery.normalizedAddress ?? delivery.address,
+            city: delivery.city,
+            state: delivery.state,
+            landmark: delivery.landmark,
+          },
+          mobilityMethod: pricingInput.mobilityMethod,
+        });
     const quote = await this.db.pricingQuote.create({
       data: {
         tenantId,
-        pricingSettingId: setting.id,
+        pricingSettingId: null,
         publicReference: `Q-${randomBytes(8).toString('hex').toUpperCase()}`,
         pickup: pickup as any,
         delivery: delivery as any,
-        pricingInput,
-        ...route,
-        pricePerKmMinor: setting.pricePerKmMinor,
-        discountBps: tier.discountBps,
-        baseAmountMinor,
-        finalAmountMinor,
-        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+        pricingInput: {
+          ...pricingInput,
+          basQuoteReference: basQuote.externalReference,
+        },
+        distanceMetres: basQuote.distanceMetres || route.distanceMetres,
+        durationSeconds: basQuote.durationSeconds || route.durationSeconds,
+        pricePerKmMinor: 0,
+        discountBps: 0,
+        baseAmountMinor: basQuote.amountMinor,
+        finalAmountMinor: basQuote.amountMinor,
+        currency: basQuote.currency,
+        expiresAt: basQuote.expiresAt,
       },
     });
     return quote;

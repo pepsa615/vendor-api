@@ -59,4 +59,12 @@ export class CreateQuoteDto {
     'large_truck',
   ])
   mobilityMethod?: string;
+  @IsOptional()
+  @IsIn([
+    'standard_package',
+    'standard_express',
+    'prime_package',
+    'prime_express',
+  ])
+  interstateServiceType?: string;
 }

@@ -205,10 +205,7 @@ export class DispatchService {
     );
     const providerQuote =
       input.mode === 'GENERAL_POOL'
-        ? await this.generalPoolQuote(
-            tenantId,
-            this.generalPoolDistanceMetres(orders, optimized.distanceMetres),
-          )
+        ? await this.generalPoolQuote(orders, input.mobilityMethod!)
         : null;
     const revenueShareBps = dispatcher?.approvedRevision
       ? Math.round(Number(dispatcher.approvedRevision.revenueSharePct) * 100)
@@ -638,8 +635,8 @@ export class DispatchService {
         'Only an unpaired runway manifest can be pushed to Open Dispatch',
       );
     const quote = await this.generalPoolQuote(
-      tenantId,
-      dispatch.optimizedDistanceMetres,
+      dispatch.items.map((item) => item.order),
+      mobilityMethod,
     );
     const markup = await this.fees.resolveOptional(
       'GENERAL_POOL_MARKUP',
@@ -1528,21 +1525,29 @@ export class DispatchService {
       throw new UnauthorizedException('Invalid pepsa-order event signature');
   }
 
-  private generalPoolDistanceMetres(
-    orders: Array<{ distanceMetres?: number | null }>,
-    optimizedDistanceMetres: number,
+  /**
+   * Open Dispatch fare from the generic BAS last-mile price book (same book
+   * as customer), summed per delivery stop. No per-tenant fallback: an
+   * unpriced state or BAS outage fails the quote with a clear error.
+   */
+  private async generalPoolQuote(
+    orders: Array<{ pickup: unknown; delivery: unknown }>,
+    mobilityMethod: string,
   ) {
-    if (orders.length === 1 && orders[0]?.distanceMetres)
-      return orders[0].distanceMetres;
-    return optimizedDistanceMetres;
-  }
-
-  private async generalPoolQuote(tenantId: string, distanceMetres: number) {
-    const priced = await this.pricing.quoteAmountForDistance(
-      tenantId,
-      distanceMetres,
-    );
-    return { amountMinor: priced.amountMinor, currency: priced.currency };
+    let amountMinor = 0;
+    let currency = 'NGN';
+    for (const order of orders) {
+      const pickup = this.routeAddress(order.pickup as any);
+      const delivery = this.routeAddress(order.delivery as any);
+      const priced = await this.pricing.quoteOpenDispatch({
+        pickup,
+        delivery,
+        mobilityMethod,
+      });
+      amountMinor += priced.amountMinor;
+      currency = priced.currency;
+    }
+    return { amountMinor, currency };
   }
 
   private eligible(order: any) {
