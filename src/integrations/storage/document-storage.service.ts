@@ -14,18 +14,52 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createConnection } from 'node:net';
 import { randomUUID } from 'node:crypto';
 
-const allowed = new Set(['image/jpeg', 'image/png', 'application/pdf']);
-const matchesSignature = (mime: string, value: Buffer): boolean =>
-  (mime === 'application/pdf' && value.subarray(0, 5).toString() === '%PDF-') ||
-  (mime === 'image/png' &&
-    value
-      .subarray(0, 8)
-      .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
-  (mime === 'image/jpeg' &&
-    value[0] === 0xff &&
-    value[1] === 0xd8 &&
-    value.at(-2) === 0xff &&
-    value.at(-1) === 0xd9);
+export type DetectedDocumentFormat = { mimeType: string; extension: string };
+
+const HEIC_BRANDS = new Set([
+  'heic',
+  'heix',
+  'hevc',
+  'hevx',
+  'heim',
+  'heis',
+  'hevm',
+  'hevs',
+  'mif1',
+  'mif2',
+  'msf1',
+]);
+
+/**
+ * Detect the real format from file content, never the client-declared MIME
+ * type. Mobile browsers routinely send HEIC/WebP photos, an empty type, or
+ * application/octet-stream for perfectly valid documents; trusting the
+ * declared type rejected those uploads (415) while the UI showed the file
+ * as selected, so vendors were stuck on "proof of address required".
+ */
+export function detectDocumentFormat(
+  value: Buffer,
+): DetectedDocumentFormat | null {
+  if (value.subarray(0, 5).toString() === '%PDF-')
+    return { mimeType: 'application/pdf', extension: 'pdf' };
+  if (
+    value.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  )
+    return { mimeType: 'image/png', extension: 'png' };
+  if (value[0] === 0xff && value[1] === 0xd8 && value[2] === 0xff)
+    return { mimeType: 'image/jpeg', extension: 'jpg' };
+  if (
+    value.subarray(0, 4).toString() === 'RIFF' &&
+    value.subarray(8, 12).toString() === 'WEBP'
+  )
+    return { mimeType: 'image/webp', extension: 'webp' };
+  if (
+    value.subarray(4, 8).toString() === 'ftyp' &&
+    HEIC_BRANDS.has(value.subarray(8, 12).toString())
+  )
+    return { mimeType: 'image/heic', extension: 'heic' };
+  return null;
+}
 
 @Injectable()
 export class DocumentStorageService {
@@ -41,29 +75,23 @@ export class DocumentStorageService {
       })
     : undefined;
 
-  validate(file: Express.Multer.File) {
-    if (
-      !allowed.has(file.mimetype) ||
-      !matchesSignature(file.mimetype, file.buffer)
-    )
+  validate(file: Express.Multer.File): DetectedDocumentFormat {
+    const format = detectDocumentFormat(file.buffer);
+    if (!format)
       throw new UnsupportedMediaTypeException(
-        'Only valid JPG, PNG, and PDF files are accepted',
+        'Only valid JPG, PNG, WebP, HEIC, and PDF files are accepted',
       );
     if (file.size > 15 * 1024 * 1024)
       throw new UnsupportedMediaTypeException('Document exceeds 15 MB');
+    return format;
   }
 
   async store(
     tenantId: string,
     file: Express.Multer.File,
-  ): Promise<{ objectKey: string; scanMessage: string }> {
-    this.validate(file);
-    const suffix =
-      file.mimetype === 'application/pdf'
-        ? 'pdf'
-        : file.mimetype === 'image/png'
-          ? 'png'
-          : 'jpg';
+  ): Promise<{ objectKey: string; scanMessage: string; mimeType: string }> {
+    const format = this.validate(file);
+    const suffix = format.extension;
     const id = randomUUID();
     const quarantine = `quarantine/${tenantId}/${id}.${suffix}`;
     const clean = `clean/${tenantId}/${id}.${suffix}`;
@@ -73,6 +101,7 @@ export class DocumentStorageService {
       return {
         objectKey: `local/${tenantId}/${id}.${suffix}`,
         scanMessage: 'local-development-scan',
+        mimeType: format.mimeType,
       };
     }
     await this.client.send(
@@ -80,7 +109,7 @@ export class DocumentStorageService {
         Bucket: this.bucket,
         Key: quarantine,
         Body: file.buffer,
-        ContentType: file.mimetype,
+        ContentType: format.mimeType,
       }),
     );
     const scanMessage = await this.scan(file.buffer);
@@ -103,7 +132,7 @@ export class DocumentStorageService {
     await this.client.send(
       new DeleteObjectCommand({ Bucket: this.bucket, Key: quarantine }),
     );
-    return { objectKey: clean, scanMessage };
+    return { objectKey: clean, scanMessage, mimeType: format.mimeType };
   }
 
   async signedDownload(objectKey: string): Promise<string> {

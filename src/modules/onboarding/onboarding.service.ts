@@ -193,7 +193,7 @@ export class OnboardingService {
         documentType: metadata.documentType,
         objectKey: stored.objectKey,
         originalName: file.originalname,
-        mimeType: file.mimetype,
+        mimeType: stored.mimeType,
         sizeBytes: file.size,
         checksum: createHash('sha256').update(file.buffer).digest('hex'),
         status: 'CLEAN',
@@ -255,10 +255,32 @@ export class OnboardingService {
             missing.push(`${director.id}:${type}`);
         }
     }
-    if (missing.length)
+    if (missing.length) {
+      const labels: Record<string, string> = {
+        PROOF_OF_ID: 'Proof of ID',
+        PROOF_OF_ADDRESS: 'Proof of Address',
+        HEADSHOT: 'Passport: Headshot',
+        BUSINESS_CERTIFICATE: 'Business Certificate',
+        MEMART_CERTIFICATE: 'Memart Certificate',
+        STATUS_REPORT: 'Status Report',
+        PROOF_OF_BUSINESS_ADDRESS: 'Proof of Business Address',
+      };
+      const names = missing.map((entry) => {
+        const type = entry.includes(':') ? entry.split(':').at(-1)! : entry;
+        const director = entry.includes(':')
+          ? application.directors.find(
+              ({ id }) => id === entry.slice(0, entry.lastIndexOf(':')),
+            )
+          : undefined;
+        const label = labels[type] ?? type;
+        return director
+          ? `${label} (${director.firstName} ${director.lastName})`
+          : label;
+      });
       throw new BadRequestException(
-        `Required documents missing: ${missing.join(', ')}`,
+        `Required documents missing: ${names.join(', ')}`,
       );
+    }
     const submitted =
       application.status === 'REJECTED'
         ? await this.db.$transaction(async (tx) => {
