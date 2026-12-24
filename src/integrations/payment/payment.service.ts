@@ -354,8 +354,7 @@ export class PaymentService {
             expiry_hours: 1,
           }),
           signal: AbortSignal.timeout(
-            opts?.timeoutMs ??
-              Number(this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000),
+            Number(this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000),
           ),
         },
       );
