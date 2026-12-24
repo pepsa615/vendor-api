@@ -8,7 +8,10 @@ import {
 import { argon2id, argon2Verify } from 'hash-wasm';
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../../core/database/prisma.service.js';
-import { PaymentService } from '../../integrations/payment/payment.service.js';
+import {
+  isPaymentOutcomeUnknown,
+  PaymentService,
+} from '../../integrations/payment/payment.service.js';
 import { AuditService } from '../../common/audit/audit.service.js';
 import {
   randomToken,
@@ -445,15 +448,20 @@ export class AccountService {
         `${key}:execute`,
       );
     } catch (error) {
+      const unknown = isPaymentOutcomeUnknown(error);
       try {
         await this.notifications?.emit({
           tenantId,
           permission: 'wallet.read',
-          type: 'TRANSFER_FAILED',
-          title: 'Transfer failed',
-          body: `A transfer of NGN ${this.money(input.amountMinor)} could not be completed.`,
+          type: unknown ? 'TRANSFER_CONFIRMING' : 'TRANSFER_FAILED',
+          title: unknown ? 'Transfer being confirmed' : 'Transfer failed',
+          body: unknown
+            ? `A transfer of NGN ${this.money(input.amountMinor)} is still being confirmed with the payment provider. Please do not retry it yet — check your statement first.`
+            : `A transfer of NGN ${this.money(input.amountMinor)} could not be completed.`,
           href: '/account?view=wallet',
-          uniqueKey: `transfer:${key}:failed`,
+          uniqueKey: unknown
+            ? `transfer:${key}:confirming`
+            : `transfer:${key}:failed`,
           email: true,
         });
       } catch {
@@ -578,7 +586,7 @@ export class AccountService {
     await this.consume(tenantId, actorId, input.challengeToken, 'VAS');
     const v = await this.ensureProvisioned(tenantId);
     const { challengeToken: _, ...safe } = input;
-    return this.pay.vas('purchase', {
+    return this.pay.vasPurchase({
       method: 'POST',
       headers: { 'idempotency-key': key },
       body: JSON.stringify({

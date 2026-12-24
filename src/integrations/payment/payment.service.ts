@@ -7,6 +7,25 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
+import { ApiError } from '../../common/errors/api-error.js';
+
+/**
+ * The provider may have completed the operation but we never saw the
+ * result (timeout / network / provider 5xx). Callers must NOT tell the
+ * user it failed or retry under a new idempotency key — reconcile with
+ * the same key instead.
+ */
+export class PaymentOutcomeUnknownError extends ApiError {
+  constructor(
+    message = 'We are still confirming this transaction with the payment provider. Do not retry yet.',
+  ) {
+    super('TRANSFER_OUTCOME_UNKNOWN', message, 502);
+  }
+}
+
+export function isPaymentOutcomeUnknown(error: unknown): boolean {
+  return error instanceof PaymentOutcomeUnknownError;
+}
 
 @Injectable()
 export class PaymentService {
@@ -17,7 +36,12 @@ export class PaymentService {
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    opts?: { baseUrl?: string; apiKey?: string },
+    opts?: {
+      baseUrl?: string;
+      apiKey?: string;
+      timeoutMs?: number;
+      unknownOnNetwork?: boolean;
+    },
   ): Promise<T> {
     const base = opts?.baseUrl ?? this.config.get<string>('PEPSA_PAYMENT_URL');
     const key =
@@ -36,7 +60,8 @@ export class PaymentService {
             ...init.headers,
           },
           signal: AbortSignal.timeout(
-            Number(this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000),
+            opts?.timeoutMs ??
+              Number(this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000),
           ),
         },
       );
@@ -78,6 +103,10 @@ export class PaymentService {
         error instanceof HttpException
       )
         throw error;
+      // Timeout / connection reset: the provider may have completed the
+      // operation. For money movement this is an UNKNOWN outcome, never a
+      // definitive failure.
+      if (opts?.unknownOnNetwork) throw new PaymentOutcomeUnknownError();
       throw new BadGatewayException('Payment provider is unavailable');
     }
   }
@@ -173,15 +202,58 @@ export class PaymentService {
       body: JSON.stringify(input),
     });
   }
+  /**
+   * Money movement with unknown-outcome reconciliation. First attempt gets
+   * a generous timeout (provider execute has taken >10s in production);
+   * on timeout/network/provider-5xx we replay the SAME idempotency key —
+   * Pepsa Pay returns the completed result — instead of reporting a false
+   * failure that invites a second debit under a new key. Only a definitive
+   * provider rejection (4xx) is returned as failure.
+   */
+  private async requestReconciled<T>(
+    path: string,
+    init: RequestInit,
+  ): Promise<T> {
+    const configured = Number(
+      this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000,
+    );
+    const firstTimeout = Math.max(configured, 30_000);
+    const delays = [0, 1_000, 2_000, 4_000, 8_000];
+    let lastUnknown: unknown;
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (delays[attempt])
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+      try {
+        return await this.request<T>(path, init, {
+          timeoutMs: attempt === 0 ? firstTimeout : 15_000,
+          unknownOnNetwork: true,
+        });
+      } catch (error) {
+        const status =
+          error instanceof HttpException ? error.getStatus() : undefined;
+        const unknown =
+          isPaymentOutcomeUnknown(error) ||
+          (status !== undefined && status >= 500);
+        if (!unknown) throw error; // definitive rejection
+        lastUnknown = error;
+        this.logger.warn(
+          `Payment outcome unknown for ${path} (attempt ${attempt + 1}/${delays.length}); reconciling with same idempotency key`,
+        );
+      }
+    }
+    throw lastUnknown instanceof PaymentOutcomeUnknownError
+      ? lastUnknown
+      : new PaymentOutcomeUnknownError();
+  }
   initiateTransfer(input: unknown, key: string) {
-    return this.request<any>('transactions/initiate', {
+    return this.requestReconciled<any>('transactions/initiate', {
       method: 'POST',
       headers: { 'idempotency-key': key },
       body: JSON.stringify(input),
     });
   }
   executeTransfer(id: string, key: string) {
-    return this.request<any>(`transactions/${id}/execute`, {
+    return this.requestReconciled<any>(`transactions/${id}/execute`, {
       method: 'POST',
       headers: { 'idempotency-key': key },
     });
@@ -250,6 +322,10 @@ export class PaymentService {
   vas(path: string, init?: RequestInit) {
     return this.request<any>(`vas/${path}`, init);
   }
+  /** VAS purchase debits the wallet: same unknown-outcome reconciliation. */
+  vasPurchase(init: RequestInit) {
+    return this.requestReconciled<any>('vas/purchase', init);
+  }
 
   async createCheckout(input: {
     userId: string;
@@ -278,7 +354,8 @@ export class PaymentService {
             expiry_hours: 1,
           }),
           signal: AbortSignal.timeout(
-            Number(this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000),
+            opts?.timeoutMs ??
+              Number(this.config.get('PEPSA_PAYMENT_TIMEOUT_MS') ?? 15000),
           ),
         },
       );
