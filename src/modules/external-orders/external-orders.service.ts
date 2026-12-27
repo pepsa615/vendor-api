@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { PrismaService } from '../../core/database/prisma.service.js';
+import { PrismaService } from '../../core/database/prisma.service.js';
 import {
   isPaymentOutcomeUnknown,
   PaymentService,
