@@ -83,7 +83,10 @@ export class CreateCustomerOrderDto extends CreateVendorOrderDto {
 export class OrderListQueryDto {
   @IsOptional() @IsString() search?: string;
   @IsOptional() @IsString() status?: string;
-  @IsOptional() @IsIn(['VENDOR_DIRECT', 'CUSTOMER_LINK']) source?: string;
+  @IsOptional()
+  @IsIn(['VENDOR_DIRECT', 'CUSTOMER_LINK', 'EXTERNAL_PARTNER'])
+  source?: string;
+  @IsOptional() @IsString() @MaxLength(120) partnerId?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page = 1;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }

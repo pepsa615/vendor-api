@@ -26,6 +26,7 @@ import { FeesModule } from './modules/fees/fees.module.js';
 import { ProvisioningModule } from './modules/provisioning/provisioning.module.js';
 import { VendorAdminModule } from './modules/vendor-admin/vendor-admin.module.js';
 import { DispatcherProvisioningModule } from './modules/dispatcher-provisioning/dispatcher-provisioning.module.js';
+import { ExternalOrdersModule } from './modules/external-orders/external-orders.module.js';
 
 @Module({
   imports: [
@@ -54,6 +55,7 @@ import { DispatcherProvisioningModule } from './modules/dispatcher-provisioning/
     FeesModule,
     ProvisioningModule,
     DispatcherProvisioningModule,
+    ExternalOrdersModule,
     VendorAdminModule,
     HealthModule,
   ],

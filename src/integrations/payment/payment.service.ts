@@ -173,8 +173,13 @@ export class PaymentService {
   settlementBalance(userId: string) {
     return this.request<any>(`settlement/${userId}/balance`);
   }
+  /**
+   * Settlement credit mints settled balance: same unknown-outcome
+   * reconciliation as transfers (replay SAME idempotency key on
+   * timeout/network/provider-5xx; only definitive 4xx is failure).
+   */
   settlementCredit(input: unknown, key: string) {
-    return this.request<any>('settlement/credits', {
+    return this.requestReconciled<any>('settlement/credits', {
       method: 'POST',
       headers: { 'idempotency-key': key },
       body: JSON.stringify(input),

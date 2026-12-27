@@ -22,6 +22,7 @@ import { VendorAdminService } from './vendor-admin.service.js';
 import { AdminReviewService } from '../admin-review/admin-review.service.js';
 import { PeopleService } from '../people/people.service.js';
 import { DispatcherProvisioningService } from '../dispatcher-provisioning/dispatcher-provisioning.service.js';
+import { ExternalOrdersService } from '../external-orders/external-orders.service.js';
 
 type AdminRequest = Request & { adminActor: AdminActor };
 
@@ -67,6 +68,23 @@ const operations = [
   ['fee-policy-retire', 'POST', 'vendor.fees.manage', 'critical'],
   ['fee-assessment-adjust', 'POST', 'vendor.fees.manage', 'critical'],
   ['fee-report', 'GET', 'vendor.finance.read', 'high'],
+  ['external-orders-list', 'GET', 'vendor.external-orders.read', 'high'],
+  ['external-batches-list', 'GET', 'vendor.external-orders.read', 'high'],
+  ['external-settlement-list', 'GET', 'vendor.external-orders.read', 'high'],
+  ['vendor-dispatchers-list', 'GET', 'vendor.external-orders.read', 'high'],
+  ['external-orders-generate', 'POST', 'vendor.external-orders.manage', 'high'],
+  [
+    'external-settlement-create',
+    'POST',
+    'vendor.external-orders.manage',
+    'critical',
+  ],
+  [
+    'external-settlement-retry',
+    'POST',
+    'vendor.external-orders.manage',
+    'critical',
+  ],
 ] as const;
 
 @UseGuards(AdminReviewGuard)
@@ -77,6 +95,7 @@ export class VendorAdminController {
     private readonly reviews: AdminReviewService,
     private readonly people: PeopleService,
     private readonly riderProvisioning: DispatcherProvisioningService,
+    private readonly externalOrders: ExternalOrdersService,
   ) {}
 
   @Get('health') health() {
@@ -181,6 +200,34 @@ export class VendorAdminController {
     }
     if (
       [
+        'external-orders-list',
+        'external-batches-list',
+        'external-settlement-list',
+        'vendor-dispatchers-list',
+      ].includes(operation)
+    ) {
+      const vendorId = params.get('vendorId') ?? undefined;
+      if (vendorId) this.assertVendorScope(request.adminActor, vendorId);
+      if (operation === 'external-orders-list')
+        return this.externalOrders.listOrders(
+          params,
+          request.adminActor.vendorIds,
+        );
+      if (operation === 'external-batches-list')
+        return this.externalOrders.listBatches(
+          params,
+          request.adminActor.vendorIds,
+        );
+      if (operation === 'external-settlement-list')
+        return this.externalOrders.listSettlements(
+          params,
+          request.adminActor.vendorIds,
+        );
+      if (!vendorId) throw new BadRequestException('vendorId is required');
+      return this.externalOrders.listDispatchers(params);
+    }
+    if (
+      [
         'operations-read',
         'finance-read',
         'exceptions-read',
@@ -229,6 +276,12 @@ export class VendorAdminController {
         ),
       );
     }
+    if (operation === 'external-settlement-retry') {
+      const tenantId = await this.externalOrders.settlementTenant(
+        String(body.settlementId ?? body.id ?? ''),
+      );
+      this.assertVendorScope(request.adminActor, tenantId);
+    }
     if (operation === 'rider-provisioning-retry') {
       const tenantId = await this.people.dispatcherTenant(
         String(body.dispatcherId ?? ''),
@@ -254,6 +307,30 @@ export class VendorAdminController {
         );
       body.approvalReference = request.adminActor.approvalId;
     }
+    // External-order mutations carry their own idempotency keys on the
+    // batch/settlement rows so a replay after an unknown settlement
+    // outcome reconciles the same settlement instead of returning a
+    // stored PENDING response.
+    if (operation === 'external-orders-generate')
+      return this.externalOrders.generate(
+        request.adminActor.actorId,
+        idempotencyKey,
+        body,
+        request.adminActor.requestId,
+      );
+    if (operation === 'external-settlement-create')
+      return this.externalOrders.createSettlement(
+        request.adminActor.actorId,
+        idempotencyKey,
+        body,
+        request.adminActor.requestId,
+      );
+    if (operation === 'external-settlement-retry')
+      return this.externalOrders.retrySettlement(
+        request.adminActor.actorId,
+        String(body.settlementId ?? body.id ?? ''),
+        request.adminActor.requestId,
+      );
     return this.service.idempotentMutation(
       request.adminActor.actorId,
       operation,

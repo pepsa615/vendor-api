@@ -410,7 +410,12 @@ export class ReportingService {
 
   async settlements(tenantId: string, query: RangeQueryDto) {
     const { from, to } = this.range(query);
-    const where = { tenantId, createdAt: { gte: from, lt: to } };
+    const where = {
+      tenantId,
+      createdAt: { gte: from, lt: to },
+      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+      ...(query.source ? { source: query.source as never } : {}),
+    };
     const [items, total] = await this.db.$transaction([
       this.db.vendorSettlementEntry.findMany({
         where,
@@ -468,6 +473,7 @@ export class ReportingService {
       [
         'Reference',
         'Source',
+        'Partner ID',
         'Counterparty',
         'Status',
         'Total minor',
@@ -478,6 +484,7 @@ export class ReportingService {
       result.items.map((e) => [
         e.sourceReference,
         e.source,
+        e.partnerId,
         e.counterpartyName,
         e.status,
         e.totalAmountMinor,
