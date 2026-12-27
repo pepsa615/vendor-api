@@ -1,0 +1,534 @@
+import { HttpException } from '@nestjs/common';
+import { describe, expect, it, vi } from 'vitest';
+import { PaymentOutcomeUnknownError } from '../../integrations/payment/payment.service.js';
+import { ExternalOrdersService } from './external-orders.service.js';
+
+const VENDOR = '11111111-1111-4111-8111-111111111111';
+const DISPATCHER = '22222222-2222-4222-8222-222222222222';
+const RIDER = '33333333-3333-4333-8333-333333333333';
+
+function fakeDb() {
+  const state: any = {
+    vendor: {
+      id: VENDOR,
+      status: 'APPROVED',
+      businessName: 'Vendor Ltd',
+      paymentProvisioning: 'ACTIVE',
+    },
+    dispatcher: {
+      id: DISPATCHER,
+      tenantId: VENDOR,
+      status: 'APPROVED',
+      availability: true,
+      riderUserId: RIDER,
+      riderProvisioningStatus: 'ACTIVE',
+      riderAccountStatus: 'ACTIVE',
+      updatedAt: new Date(),
+      approvedRevision: {
+        firstName: 'Ada',
+        lastName: 'Rider',
+        phone: '08030000000',
+        city: 'Lagos',
+        state: 'Lagos',
+        vehicleType: 'motorcycle',
+        plateNumber: 'ABC-123',
+        revenueSharePct: '80.00',
+      },
+      latestRevision: null,
+    },
+    batches: [] as any[],
+    orders: [] as any[],
+    settlements: [] as any[],
+    lines: [] as any[],
+    entries: [] as any[],
+    audits: [] as any[],
+  };
+
+  const lineFor = (orderId: string) => {
+    const line = state.lines.find((row: any) => row.orderId === orderId);
+    if (!line) return null;
+    const settlement = state.settlements.find(
+      (row: any) => row.id === line.settlementId,
+    );
+    return { ...line, settlement: { status: settlement?.status } };
+  };
+  const matchOrder = (order: any, where: any = {}) => {
+    for (const [key, value] of Object.entries(where)) {
+      if (key === 'externalSettlementLine') {
+        const line = lineFor(order.id);
+        if (value === null && line) return false;
+        if (
+          value &&
+          typeof value === 'object' &&
+          (value as any).settlement?.status &&
+          line?.settlement?.status !== (value as any).settlement.status
+        )
+          return false;
+        continue;
+      }
+      if (key === 'OR') continue;
+      if (value && typeof value === 'object' && 'in' in (value as any)) {
+        if (!(value as any).in.includes(order[key])) return false;
+        continue;
+      }
+      if (value && typeof value === 'object') continue;
+      if (order[key] !== value) return false;
+    }
+    return true;
+  };
+  const project = (row: any, select: any) => {
+    if (!select) return { ...row };
+    const out: any = {};
+    for (const key of Object.keys(select)) {
+      if (key === 'externalSettlementLine') {
+        out.externalSettlementLine = lineFor(row.id);
+      } else if (key === 'order') {
+        out.order = project(
+          state.orders.find((order: any) => order.id === row.orderId),
+          select.order.select,
+        );
+      } else out[key] = row[key];
+    }
+    return out;
+  };
+  const applyUpdate = (row: any, data: any) => {
+    for (const [key, value] of Object.entries(data)) {
+      if (value && typeof value === 'object' && 'increment' in (value as any))
+        row[key] = (row[key] ?? 0) + (value as any).increment;
+      else row[key] = value;
+    }
+    row.updatedAt = new Date();
+    return { ...row };
+  };
+
+  const db: any = {
+    vendor: { findUnique: vi.fn(async () => state.vendor) },
+    dispatcher: {
+      findFirst: vi.fn(async () => state.dispatcher),
+      findMany: vi.fn(async () => [state.dispatcher]),
+    },
+    externalOrderBatch: {
+      findUnique: vi.fn(
+        async ({ where }: any) =>
+          state.batches.find(
+            (row: any) => row.idempotencyKey === where.idempotencyKey,
+          ) ?? null,
+      ),
+      findFirst: vi.fn(async ({ where }: any) => {
+        const row = state.batches.find(
+          (item: any) =>
+            item.id === where.id &&
+            item.tenantId === where.tenantId &&
+            item.partnerId === where.partnerId,
+        );
+        return row ? { id: row.id, status: row.status } : null;
+      }),
+      create: vi.fn(async ({ data }: any) => {
+        const row = {
+          claimedCount: 0,
+          settledCount: 0,
+          settledAmountMinor: 0,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        };
+        state.batches.push(row);
+        return { ...row };
+      }),
+      update: vi.fn(async ({ where, data }: any) =>
+        applyUpdate(
+          state.batches.find((row: any) => row.id === where.id),
+          data,
+        ),
+      ),
+      findMany: vi.fn(async () =>
+        state.batches.map((row: any) => ({ ...row })),
+      ),
+      count: vi.fn(async () => state.batches.length),
+    },
+    order: {
+      createMany: vi.fn(async ({ data }: any) => {
+        for (const row of data)
+          state.orders.push({
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            ...row,
+          });
+        return { count: data.length };
+      }),
+      findMany: vi.fn(async (args: any = {}) => {
+        let rows = state.orders.filter((order: any) =>
+          matchOrder(order, args.where),
+        );
+        if (args.take)
+          rows = rows.slice(args.skip ?? 0, (args.skip ?? 0) + args.take);
+        return rows.map((row: any) =>
+          args.select
+            ? project(row, args.select)
+            : { ...row, externalSettlementLine: lineFor(row.id) },
+        );
+      }),
+      count: vi.fn(
+        async ({ where }: any) =>
+          state.orders.filter((order: any) => matchOrder(order, where)).length,
+      ),
+      aggregate: vi.fn(async ({ where }: any) => {
+        const rows = state.orders.filter((order: any) =>
+          matchOrder(order, where),
+        );
+        return {
+          _sum: {
+            amountMinor: rows.reduce(
+              (sum: number, row: any) => sum + (row.amountMinor ?? 0),
+              0,
+            ),
+          },
+          _count: { _all: rows.length },
+        };
+      }),
+      updateMany: vi.fn(async ({ where, data }: any) => {
+        const rows = state.orders.filter((order: any) =>
+          matchOrder(order, where),
+        );
+        rows.forEach((row: any) => Object.assign(row, data));
+        return { count: rows.length };
+      }),
+    },
+    externalSettlement: {
+      findUnique: vi.fn(async ({ where }: any) => {
+        const row = where.id
+          ? state.settlements.find((item: any) => item.id === where.id)
+          : state.settlements.find(
+              (item: any) => item.idempotencyKey === where.idempotencyKey,
+            );
+        return row ? { ...row } : null;
+      }),
+      create: vi.fn(async ({ data }: any) => {
+        const row = {
+          attempts: 0,
+          paymentReference: null,
+          lastError: null,
+          completedAt: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        };
+        state.settlements.push(row);
+        return { ...row };
+      }),
+      update: vi.fn(async ({ where, data }: any) =>
+        applyUpdate(
+          state.settlements.find((row: any) => row.id === where.id),
+          data,
+        ),
+      ),
+      findMany: vi.fn(async () =>
+        state.settlements.map((row: any) => ({ ...row })),
+      ),
+      count: vi.fn(async () => state.settlements.length),
+    },
+    externalSettlementLine: {
+      createMany: vi.fn(async ({ data }: any) => {
+        for (const row of data) {
+          if (state.lines.some((line: any) => line.orderId === row.orderId)) {
+            const error: any = new Error('unique orderId');
+            error.code = 'P2002';
+            throw error;
+          }
+          state.lines.push({ id: `line-${state.lines.length}`, ...row });
+        }
+        return { count: data.length };
+      }),
+      findMany: vi.fn(async ({ where, include }: any) =>
+        state.lines
+          .filter((row: any) => row.settlementId === where.settlementId)
+          .map((row: any) =>
+            include?.order
+              ? {
+                  ...row,
+                  order: project(
+                    state.orders.find((order: any) => order.id === row.orderId),
+                    include.order.select,
+                  ),
+                }
+              : { ...row },
+          ),
+      ),
+    },
+    vendorSettlementEntry: {
+      upsert: vi.fn(async ({ where, create, update }: any) => {
+        const key = where.tenantId_source_sourceReference;
+        const existing = state.entries.find(
+          (row: any) =>
+            row.tenantId === key.tenantId &&
+            row.source === key.source &&
+            row.sourceReference === key.sourceReference,
+        );
+        if (existing) return applyUpdate(existing, update);
+        const row = { id: `entry-${state.entries.length}`, ...create };
+        state.entries.push(row);
+        return { ...row };
+      }),
+    },
+    auditEvent: {
+      create: vi.fn(async ({ data }: any) => {
+        state.audits.push(data);
+        return data;
+      }),
+    },
+    $transaction: vi.fn(async (arg: any) =>
+      Array.isArray(arg) ? Promise.all(arg) : arg(db),
+    ),
+  };
+  return { db, state };
+}
+
+function setup(creditImpl?: any) {
+  const { db, state } = fakeDb();
+  const payment = {
+    settlementCredit: vi.fn(
+      creditImpl ??
+        (async () => ({ entry_id: 'pay-entry-1', status: 'settled' })),
+    ),
+  };
+  const service = new ExternalOrdersService(db as never, payment as never);
+  return { service, state, payment };
+}
+
+const generateBody = {
+  vendorId: VENDOR,
+  partnerId: 'partner-gig',
+  partnerName: 'GIG',
+  dispatcherId: DISPATCHER,
+  count: 100,
+  amountPerOrderMinor: 10_000,
+  externalReferencePrefix: 'GIG',
+  reason: 'partner orders delivered off-platform',
+};
+
+describe('ExternalOrdersService', () => {
+  it('generates record-only orders with revenue-share snapshot and replay safety', async () => {
+    const { service, state } = setup();
+    const batch: any = await service.generate('admin-1', 'gen-1', generateBody);
+    expect(batch.count).toBe(100);
+    expect(batch.totalAmountMinor).toBe(1_000_000);
+    expect(batch.revenueSharePct).toBe(80);
+    expect(batch.orderIds).toHaveLength(100);
+    expect(state.orders).toHaveLength(100);
+    expect(state.orders[0]).toMatchObject({
+      source: 'EXTERNAL_PARTNER',
+      status: 'RECORDED',
+      paymentStatus: 'NOT_REQUIRED',
+      partnerId: 'partner-gig',
+      partnerName: 'GIG',
+      externalReference: 'GIG-0001',
+      dispatcherId: DISPATCHER,
+      riderUserId: RIDER,
+      amountMinor: 10_000,
+    });
+    const replay: any = await service.generate(
+      'admin-1',
+      'gen-1',
+      generateBody,
+    );
+    expect(replay.replayed).toBe(true);
+    expect(replay.id).toBe(batch.id);
+    expect(state.orders).toHaveLength(100);
+    await expect(
+      service.generate('admin-1', 'gen-1', { ...generateBody, count: 50 }),
+    ).rejects.toThrow('Idempotency key conflict');
+    await expect(
+      service.generate('admin-1', 'gen-2', { ...generateBody, count: 1001 }),
+    ).rejects.toThrow('count must be');
+  });
+
+  it('settles partially with server-side total, then the remainder; double-settle is blocked', async () => {
+    const { service, state, payment } = setup();
+    const batch: any = await service.generate('admin-1', 'gen-1', generateBody);
+    const settlement: any = await service.createSettlement(
+      'admin-1',
+      'settle-1',
+      {
+        vendorId: VENDOR,
+        partnerId: 'partner-gig',
+        batchId: batch.id,
+        quantity: 60,
+        totalAmountMinor: 1, // client total must be ignored
+        fundingReference: 'GIG-PAY-001',
+        reason: 'weekly settlement',
+        approvalReference: 'approval-1',
+      },
+    );
+    expect(settlement.status).toBe('COMPLETED');
+    expect(settlement.orderCount).toBe(60);
+    expect(settlement.totalAmountMinor).toBe(600_000);
+    expect(payment.settlementCredit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        external_user_id: VENDOR,
+        amount: '6000.00',
+        currency: 'NGN',
+        source_type: 'external_partner',
+        source_reference: `external-settlement:${settlement.id}`,
+      }),
+      `external-settlement:${settlement.id}`,
+    );
+    expect(
+      state.orders.filter((order: any) => order.paymentStatus === 'PAID'),
+    ).toHaveLength(60);
+    expect(state.entries).toHaveLength(1);
+    expect(state.entries[0]).toMatchObject({
+      source: 'EXTERNAL_PARTNER',
+      sourceReference: settlement.id,
+      partnerId: 'partner-gig',
+      counterpartyName: 'GIG',
+      totalAmountMinor: 600_000,
+      earningsMinor: 600_000,
+      status: 'COMPLETED',
+    });
+    expect(state.batches[0]).toMatchObject({
+      status: 'PARTIALLY_SETTLED',
+      claimedCount: 60,
+      settledCount: 60,
+      settledAmountMinor: 600_000,
+    });
+
+    const rest: any = await service.createSettlement('admin-1', 'settle-2', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      batchId: batch.id,
+      fundingReference: 'GIG-PAY-002',
+      reason: 'remainder',
+    });
+    expect(rest.orderCount).toBe(40);
+    expect(state.batches[0].status).toBe('SETTLED');
+    await expect(
+      service.createSettlement('admin-1', 'settle-3', {
+        vendorId: VENDOR,
+        partnerId: 'partner-gig',
+        batchId: batch.id,
+        quantity: 1,
+        fundingReference: 'GIG-PAY-003',
+        reason: 'too much',
+      }),
+    ).rejects.toThrow('Only 0 unsettled');
+    expect(state.entries).toHaveLength(2);
+  });
+
+  it('unknown credit outcome stays PENDING and retry reconciles with the same Pay key', async () => {
+    let calls = 0;
+    const { service, state, payment } = setup(async () => {
+      calls += 1;
+      if (calls === 1) throw new PaymentOutcomeUnknownError();
+      return { entry_id: 'pay-entry-9', status: 'settled' };
+    });
+    await service.generate('admin-1', 'gen-1', {
+      ...generateBody,
+      count: 10,
+    });
+    const pending: any = await service.createSettlement('admin-1', 's-1', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      quantity: 10,
+      fundingReference: 'FUND-1',
+      reason: 'settle',
+    });
+    expect(pending.status).toBe('PENDING');
+    expect(pending.outcomeUnknown).toBe(true);
+    expect(
+      state.orders.every(
+        (order: any) => order.paymentStatus === 'NOT_REQUIRED',
+      ),
+    ).toBe(true);
+    expect(state.entries).toHaveLength(0);
+
+    const done: any = await service.retrySettlement('admin-1', pending.id);
+    expect(done.status).toBe('COMPLETED');
+    expect(done.attempts).toBe(2);
+    const keys = payment.settlementCredit.mock.calls.map(
+      (call: any[]) => call[1],
+    );
+    expect(keys).toEqual([
+      `external-settlement:${pending.id}`,
+      `external-settlement:${pending.id}`,
+    ]);
+    expect(state.entries).toHaveLength(1);
+    // Retry after completion is a no-op replay.
+    const replay: any = await service.retrySettlement('admin-1', pending.id);
+    expect(replay.replayed).toBe(true);
+    expect(payment.settlementCredit).toHaveBeenCalledTimes(2);
+  });
+
+  it('definitive credit rejection marks FAILED (retryable), fundingReference is required', async () => {
+    let calls = 0;
+    const { service } = setup(async () => {
+      calls += 1;
+      if (calls === 1)
+        throw new HttpException('Settlement wallet not found', 404);
+      return { entry_id: 'pay-entry-2', status: 'settled' };
+    });
+    await service.generate('admin-1', 'gen-1', { ...generateBody, count: 5 });
+    await expect(
+      service.createSettlement('admin-1', 's-0', {
+        vendorId: VENDOR,
+        partnerId: 'partner-gig',
+        quantity: 5,
+        reason: 'no funding ref',
+      }),
+    ).rejects.toThrow('fundingReference is required');
+    const failed: any = await service.createSettlement('admin-1', 's-1', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      quantity: 5,
+      fundingReference: 'FUND-1',
+      reason: 'settle',
+    });
+    expect(failed.status).toBe('FAILED');
+    expect(failed.outcomeUnknown).toBe(false);
+    const done: any = await service.retrySettlement('admin-1', failed.id);
+    expect(done.status).toBe('COMPLETED');
+  });
+
+  it('reports record-only rider earnings split by settlement state', async () => {
+    const { service } = setup();
+    await service.generate('admin-1', 'gen-1', generateBody);
+    await service.createSettlement('admin-1', 's-1', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      quantity: 25,
+      fundingReference: 'FUND-1',
+      reason: 'settle',
+    });
+    const earnings: any = await service.riderExternalEarnings(
+      new URLSearchParams({ riderUserId: RIDER, pageSize: '5' }),
+    );
+    expect(earnings.payoutStatus).toBe('RECORD_ONLY');
+    expect(earnings.items).toHaveLength(5);
+    expect(earnings.items[0].riderEarningsMinor).toBe(8_000); // 80% of ₦100
+    expect(earnings.totals).toMatchObject({
+      orderCount: 100,
+      totalAmountMinor: 1_000_000,
+      earningsMinor: 800_000,
+      settledOrderCount: 25,
+      settledEarningsMinor: 200_000,
+      unsettledOrderCount: 75,
+      unsettledEarningsMinor: 600_000,
+    });
+    const dispatchers: any = await service.listDispatchers(
+      new URLSearchParams({ vendorId: VENDOR }),
+    );
+    expect(dispatchers.items[0]).toMatchObject({
+      dispatcherId: DISPATCHER,
+      riderUserId: RIDER,
+      revenueSharePct: 80,
+      eligible: true,
+    });
+    const settled: any = await service.listOrders(
+      new URLSearchParams({ vendorId: VENDOR, settled: 'true' }),
+    );
+    expect(settled.total).toBe(25);
+    const unsettled: any = await service.listOrders(
+      new URLSearchParams({ vendorId: VENDOR, settled: 'false' }),
+    );
+    expect(unsettled.total).toBe(75);
+  });
+});

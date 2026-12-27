@@ -85,6 +85,7 @@ export class OrdersService {
     const where: any = {
       tenantId,
       ...(query.source ? { source: query.source } : {}),
+      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.search
         ? {
@@ -97,6 +98,18 @@ export class OrdersService {
               },
               {
                 itemDescription: {
+                  contains: query.search,
+                  mode: 'insensitive',
+                },
+              },
+              {
+                externalReference: {
+                  contains: query.search,
+                  mode: 'insensitive',
+                },
+              },
+              {
+                partnerName: {
                   contains: query.search,
                   mode: 'insensitive',
                 },

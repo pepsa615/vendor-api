@@ -6,6 +6,7 @@ import { PeopleModule } from '../people/people.module.js';
 import { VendorAdminController } from './vendor-admin.controller.js';
 import { VendorAdminService } from './vendor-admin.service.js';
 import { DispatcherProvisioningModule } from '../dispatcher-provisioning/dispatcher-provisioning.module.js';
+import { ExternalOrdersModule } from '../external-orders/external-orders.module.js';
 
 @Module({
   imports: [
@@ -14,6 +15,7 @@ import { DispatcherProvisioningModule } from '../dispatcher-provisioning/dispatc
     ProvisioningModule,
     PeopleModule,
     DispatcherProvisioningModule,
+    ExternalOrdersModule,
   ],
   controllers: [VendorAdminController],
   providers: [VendorAdminService],

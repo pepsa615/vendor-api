@@ -40,6 +40,7 @@ async function bootstrap() {
       { path: 'internal/admin/v1/{*path}', method: RequestMethod.ALL },
       // Rider-backend presence fan-out (no IAM session).
       { path: 'internal/v1/{*path}', method: RequestMethod.ALL },
+      { path: 'internal/rider/{*path}', method: RequestMethod.ALL },
     ],
   });
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });

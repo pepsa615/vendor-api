@@ -86,6 +86,20 @@ enum ChallengeType {
 enum SettlementEntrySource {
   RIDER_FULFILLED
   CUSTOMER_LINK
+  EXTERNAL_PARTNER
+}
+
+enum ExternalOrderBatchStatus {
+  GENERATED
+  PARTIALLY_SETTLED
+  SETTLED
+  VOID
+}
+
+enum ExternalSettlementStatus {
+  PENDING
+  COMPLETED
+  FAILED
 }
 
 enum SettlementEntryStatus {
@@ -155,10 +169,12 @@ enum RiderProvisioningStatus {
 enum OrderSource {
   VENDOR_DIRECT
   CUSTOMER_LINK
+  EXTERNAL_PARTNER
 }
 
 enum VendorOrderStatus {
   DRAFT
+  RECORDED
   READY
   PENDING_PAYMENT
   PENDING_ACCEPTANCE
@@ -243,6 +259,8 @@ model Vendor {
   provisioningSagas      VendorProvisioningSaga[]
   feePolicyOverrides     FeePolicyVersion[]
   reconciliationCases    ReconciliationCase[]
+  externalOrderBatches   ExternalOrderBatch[]
+  externalSettlements    ExternalSettlement[]
 
   @@map("vendors")
 }
@@ -394,6 +412,13 @@ model Order {
   durationSeconds Int?
   amountMinor     Int?
   currency        String                 @default("NGN")
+  partnerId       String?
+  partnerName     String?
+  generationBatchId String?              @db.Uuid
+  externalReference String?
+  dispatcherId    String?                @db.Uuid
+  riderUserId     String?                @db.Uuid
+  revenueSharePct Decimal?               @db.Decimal(5, 2)
   createdById     String?
   acceptedAt      DateTime?
   cancelledAt     DateTime?
@@ -403,11 +428,18 @@ model Order {
   customer        Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
   quote           PricingQuote?          @relation(fields: [quoteId], references: [id], onDelete: Restrict)
   checkout        CheckoutSession?
+  generationBatch ExternalOrderBatch?    @relation(fields: [generationBatchId], references: [id], onDelete: Restrict)
+  dispatcher      Dispatcher?            @relation(fields: [dispatcherId], references: [id], onDelete: Restrict)
+  externalSettlementLine ExternalSettlementLine?
   batchItem       BatchItem?
   manifestItems   ManifestRevisionItem[]
   dispatchItems   DispatchItem[]
 
+  @@unique([tenantId, partnerId, externalReference])
   @@index([tenantId, source, status, createdAt])
+  @@index([tenantId, partnerId, createdAt])
+  @@index([generationBatchId])
+  @@index([riderUserId, source, createdAt])
   @@map("orders")
 }
 
@@ -633,6 +665,8 @@ model Dispatcher {
   dispatches                 Dispatch[]
   manifestAssignments        ManifestTransportAssignment[]
   riderProvisioningSagas     DispatcherProvisioningSaga[]
+  externalOrders             Order[]
+  externalOrderBatches       ExternalOrderBatch[]
 
   @@index([tenantId, status])
   @@index([tenantId, availability])
@@ -887,6 +921,7 @@ model VendorSettlementEntry {
   sourceReference  String
   counterpartyId   String?
   counterpartyName String?
+  partnerId        String?
   totalAmountMinor Int
   earningsMinor    Int
   currency         String                @default("NGN")
@@ -898,7 +933,84 @@ model VendorSettlementEntry {
 
   @@unique([tenantId, source, sourceReference])
   @@index([tenantId, status, createdAt])
+  @@index([tenantId, partnerId, createdAt])
   @@map("vendor_settlement_entries")
+}
+
+model ExternalOrderBatch {
+  id                      String                   @id @default(uuid()) @db.Uuid
+  tenantId                String                   @db.Uuid
+  partnerId               String
+  partnerName             String
+  dispatcherId            String                   @db.Uuid
+  riderUserId             String                   @db.Uuid
+  revenueSharePct         Decimal                  @db.Decimal(5, 2)
+  count                   Int
+  amountPerOrderMinor     Int
+  totalAmountMinor        Int
+  currency                String                   @default("NGN")
+  status                  ExternalOrderBatchStatus @default(GENERATED)
+  claimedCount            Int                      @default(0)
+  settledCount            Int                      @default(0)
+  settledAmountMinor      Int                      @default(0)
+  externalReferencePrefix String?
+  note                    String?
+  reason                  String
+  idempotencyKey          String?                  @unique
+  createdById             String
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  vendor                  Vendor                   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  dispatcher              Dispatcher               @relation(fields: [dispatcherId], references: [id], onDelete: Restrict)
+  orders                  Order[]
+  settlements             ExternalSettlement[]
+
+  @@index([tenantId, partnerId, createdAt])
+  @@index([tenantId, status, createdAt])
+  @@map("external_order_batches")
+}
+
+model ExternalSettlement {
+  id               String                   @id @default(uuid()) @db.Uuid
+  tenantId         String                   @db.Uuid
+  partnerId        String
+  partnerName      String
+  batchId          String?                  @db.Uuid
+  fundingReference String
+  reason           String
+  orderCount       Int
+  totalAmountMinor Int
+  currency         String                   @default("NGN")
+  status           ExternalSettlementStatus @default(PENDING)
+  paymentReference String?
+  lastError        String?
+  attempts         Int                      @default(0)
+  approvalReference String?
+  idempotencyKey   String?                  @unique
+  createdById      String
+  completedAt      DateTime?
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+  vendor           Vendor                   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  batch            ExternalOrderBatch?      @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  lines            ExternalSettlementLine[]
+
+  @@index([tenantId, partnerId, createdAt])
+  @@index([tenantId, status, createdAt])
+  @@map("external_settlements")
+}
+
+model ExternalSettlementLine {
+  id           String             @id @default(uuid()) @db.Uuid
+  settlementId String             @db.Uuid
+  orderId      String             @unique @db.Uuid
+  amountMinor  Int
+  createdAt    DateTime           @default(now())
+  settlement   ExternalSettlement @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+  order        Order              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@index([settlementId])
+  @@map("external_settlement_lines")
 }
 
 model FeeReceivable {
