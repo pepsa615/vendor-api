@@ -66,10 +66,24 @@ describe('BasPricingAdapter', () => {
     expect(sent.origin.country).toBe('Nigeria');
   });
 
-  it('passes interstate service type and category mapping', async () => {
+  it('passes delivery option, declared value and category mapping, and returns the breakdown', async () => {
     const calls = mockFetch({
       status: 201,
-      body: { data: { id: 'q2', quotedAmount: 5400, currency: 'NGN' } },
+      body: {
+        data: {
+          id: 'q2',
+          quotedAmount: 5400,
+          currency: 'NGN',
+          breakdown: {
+            deliveryOption: 'hub',
+            hubCollectionOnly: true,
+            interstateMessage: 'Hub collection only over 50 kg',
+            pricePerKg: 90,
+            originZone: 'SW',
+            destinationZone: 'SW',
+          },
+        },
+      },
     });
     const quote = await new BasPricingAdapter(config).quoteInterstate({
       pickup: { city: 'Ibadan', state: 'Oyo' },
@@ -77,16 +91,78 @@ describe('BasPricingAdapter', () => {
       category: 'mail_parcel',
       handling: 'GENERAL',
       declaredValue: 0,
-      weightKg: 1,
+      weightKg: 60,
       dimensionsCm: { length: 1, width: 1, height: 1 },
       quantity: 1,
       description: '',
-      interstateServiceType: 'prime_express',
+      deliveryOption: 'hub',
     });
     expect(quote.amountMinor).toBe(540000);
+    expect(quote.interstateBreakdown).toMatchObject({
+      deliveryOption: 'hub',
+      hubCollectionOnly: true,
+      pricePerKg: 90,
+    });
     const sent = calls.find((c) => c.url.endsWith('/v1/pricing/quotes'))!.body;
-    expect(sent.interstateServiceType).toBe('prime_express');
+    expect(sent.deliveryOption).toBe('hub');
+    expect(sent.declaredValue).toBe(0);
+    expect(sent).not.toHaveProperty('interstateServiceType');
     expect(sent.orderType).toBe('Mail and Small Parcel');
+  });
+
+  it('defaults delivery option to last_mile and maps deprecated service types', async () => {
+    const calls = mockFetch({
+      status: 201,
+      body: { data: { id: 'q3', quotedAmount: 6600, currency: 'NGN' } },
+    });
+    const base = {
+      pickup: { city: 'Ibadan', state: 'Oyo' },
+      delivery: { city: 'Lagos', state: 'Lagos' },
+      category: 'mail_parcel',
+      handling: 'GENERAL',
+      declaredValue: 50000,
+      weightKg: 2,
+      dimensionsCm: { length: 1, width: 1, height: 1 },
+      quantity: 1,
+      description: '',
+    };
+    await new BasPricingAdapter(config).quoteInterstate(base);
+    await new BasPricingAdapter(config).quoteInterstate({
+      ...base,
+      interstateServiceType: 'standard_package',
+    });
+    const sent = calls
+      .filter((c) => c.url.endsWith('/v1/pricing/quotes'))
+      .map((c) => c.body);
+    expect(sent[0].deliveryOption).toBe('last_mile');
+    expect(sent[0].declaredValue).toBe(50000);
+    expect(sent[1].deliveryOption).toBe('hub');
+    expect(sent[1]).not.toHaveProperty('interstateServiceType');
+  });
+
+  it('surfaces the bulk threshold as a clean message', async () => {
+    mockFetch({
+      status: 422,
+      body: {
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'BULK_COURIER_REQUIRED: 100kg and above',
+        },
+      },
+    });
+    await expect(
+      new BasPricingAdapter(config).quoteInterstate({
+        pickup: { city: 'Ibadan', state: 'Oyo' },
+        delivery: { city: 'Lagos', state: 'Lagos' },
+        category: 'mail_parcel',
+        handling: 'GENERAL',
+        declaredValue: 0,
+        weightKg: 100,
+        dimensionsCm: { length: 1, width: 1, height: 1 },
+        quantity: 1,
+        description: '',
+      }),
+    ).rejects.toThrow(/bulk courier service/);
   });
 
   it('surfaces BAS 422 reason as BadRequest, not an outage', async () => {

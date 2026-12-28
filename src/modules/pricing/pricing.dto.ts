@@ -59,6 +59,10 @@ export class CreateQuoteDto {
     'large_truck',
   ])
   mobilityMethod?: string;
+  // Interstate v4: hub collection vs doorstep; omitted defaults to
+  // last_mile for vendor flows.
+  @IsOptional() @IsIn(['hub', 'last_mile']) deliveryOption?: string;
+  // Deprecated v3 service type; mapped onto deliveryOption, never sent to BAS.
   @IsOptional()
   @IsIn([
     'standard_package',

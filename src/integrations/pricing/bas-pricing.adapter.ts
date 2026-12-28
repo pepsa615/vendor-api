@@ -5,6 +5,70 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+export type DeliveryOption = 'hub' | 'last_mile';
+
+export type InterstateBreakdown = {
+  deliveryOption?: DeliveryOption;
+  hubCollectionOnly?: boolean;
+  interstateMessage?: string;
+  lastMileCharge?: number;
+  pricePerKg?: number;
+  originZone?: string;
+  destinationZone?: string;
+  baseCharge?: number;
+  insuranceCharge?: number;
+};
+
+/**
+ * Resolve the v4 delivery option: explicit wins; a deprecated v3 service
+ * type maps onto its equivalent (standard_* hub, prime_* doorstep); neither
+ * defaults to doorstep last-mile for vendor/Open Dispatch flows.
+ */
+export function resolveDeliveryOption(
+  deliveryOption?: string | null,
+  interstateServiceType?: string | null,
+): DeliveryOption {
+  if (deliveryOption === 'hub' || deliveryOption === 'last_mile')
+    return deliveryOption;
+  if (interstateServiceType?.startsWith('standard_')) return 'hub';
+  return 'last_mile';
+}
+
+function pickBreakdown(
+  source: Record<string, unknown> | undefined,
+): InterstateBreakdown | undefined {
+  if (!source) return undefined;
+  const breakdown: InterstateBreakdown = {};
+  if (source.deliveryOption === 'hub' || source.deliveryOption === 'last_mile')
+    breakdown.deliveryOption = source.deliveryOption;
+  if (typeof source.hubCollectionOnly === 'boolean')
+    breakdown.hubCollectionOnly = source.hubCollectionOnly;
+  for (const field of [
+    'lastMileCharge',
+    'pricePerKg',
+    'baseCharge',
+    'insuranceCharge',
+  ] as const) {
+    const value = Number(source[field]);
+    if (source[field] !== undefined && Number.isFinite(value))
+      breakdown[field] = value;
+  }
+  if (breakdown.insuranceCharge === undefined) {
+    const value = Number(source.insuranceAmount);
+    if (source.insuranceAmount !== undefined && Number.isFinite(value))
+      breakdown.insuranceCharge = value;
+  }
+  for (const field of [
+    'interstateMessage',
+    'originZone',
+    'destinationZone',
+  ] as const) {
+    if (typeof source[field] === 'string' && source[field])
+      breakdown[field] = source[field] as string;
+  }
+  return Object.keys(breakdown).length ? breakdown : undefined;
+}
+
 export type BasInterstateQuoteInput = {
   pickup: object;
   delivery: object;
@@ -15,6 +79,8 @@ export type BasInterstateQuoteInput = {
   dimensionsCm: { length: number; width: number; height: number };
   quantity: number;
   description: string;
+  deliveryOption?: DeliveryOption;
+  /** Deprecated v3 service type; mapped onto deliveryOption, never sent. */
   interstateServiceType?: string;
 };
 
@@ -35,6 +101,7 @@ export type BasLastMileQuoteInput = {
 
 export type BasQuote = {
   externalReference: string;
+  interstateBreakdown?: InterstateBreakdown;
   amountMinor: number;
   currency: string;
   distanceMetres: number;
@@ -72,7 +139,10 @@ export class BasPricingAdapter {
       weightKg: input.weightKg,
       orderType: category,
       declaredValue: input.declaredValue,
-      interstateServiceType: input.interstateServiceType ?? 'standard_package',
+      deliveryOption: resolveDeliveryOption(
+        input.deliveryOption,
+        input.interstateServiceType,
+      ),
       metadata: {
         source: 'vendor',
         category,
@@ -129,10 +199,15 @@ export class BasPricingAdapter {
     if (!response.ok) {
       const message = payload.error?.message ?? payload.message;
       // BAS 4xx carries a specific, client-safe reason (route unavailable,
-      // unpriced state, unoffered service type): surface it, do not mask
-      // it as an outage and never fall back to another price book.
+      // unpriced state): surface it, do not mask it as an outage and never
+      // fall back to another price book. The bulk threshold gets a clean
+      // message instead of the raw BULK_COURIER_REQUIRED token.
       if (response.status >= 400 && response.status < 500 && message)
-        throw new BadRequestException(message);
+        throw new BadRequestException(
+          /bulk_courier_required|bulk courier/i.test(message)
+            ? 'Parcels of 100 kg and above need our bulk courier service and cannot be priced online. Please contact Pepsa support to arrange a bulk shipment.'
+            : message,
+        );
       throw new ServiceUnavailableException(
         'Pricing service is unavailable. Please try again shortly.',
       );
@@ -141,7 +216,16 @@ export class BasPricingAdapter {
     if (!data?.id || !Number.isFinite(Number(data.quotedAmount)))
       throw new ServiceUnavailableException('BAS returned an invalid quote');
     const breakdown = data.breakdown as Record<string, unknown> | undefined;
+    const snapshot = data.pricingSnapshot as
+      Record<string, unknown> | undefined;
     return {
+      interstateBreakdown:
+        pickBreakdown(breakdown) ??
+        pickBreakdown(
+          snapshot?.breakdown as Record<string, unknown> | undefined,
+        ) ??
+        pickBreakdown(snapshot) ??
+        pickBreakdown(data),
       externalReference: String(data.id),
       amountMinor: Math.round(Number(data.quotedAmount) * 100),
       currency: String(data.currency ?? 'NGN'),

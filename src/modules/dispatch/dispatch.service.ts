@@ -261,6 +261,9 @@ export class DispatchService {
         input.mode === 'GENERAL_POOL'
           ? new Date(Date.now() + 10 * 60_000).toISOString()
           : null,
+      deliveryOption: providerQuote?.deliveryOption ?? null,
+      interstateBreakdown: providerQuote?.interstateBreakdown ?? null,
+      interstateMessage: providerQuote?.interstateMessage ?? null,
       providerOrders: orders.map((item) => {
         const parcel = item.parcelMetadata as any;
         return {
@@ -660,6 +663,9 @@ export class DispatchService {
       amountMinor: split.fundingRequiredMinor,
       currency: quote.currency,
       mobilityMethod,
+      deliveryOption: quote.deliveryOption,
+      interstateBreakdown: quote.interstateBreakdown,
+      interstateMessage: quote.interstateMessage,
       distanceMetres: dispatch.optimizedDistanceMetres,
       durationSeconds: dispatch.optimizedDurationSeconds,
       itemCount: dispatch.items.length,
@@ -1526,28 +1532,60 @@ export class DispatchService {
   }
 
   /**
-   * Open Dispatch fare from the generic BAS last-mile price book (same book
-   * as customer), summed per delivery stop. No per-tenant fallback: an
-   * unpriced state or BAS outage fails the quote with a clear error.
+   * Open Dispatch fare from the generic BAS price book (same book as
+   * customer), summed per delivery stop. Interstate stops price through
+   * the interstate book (delivery option from the order, defaulting to
+   * doorstep last-mile; declared value required). No per-tenant fallback:
+   * an unpriced state or BAS outage fails the quote with a clear error.
    */
   private async generalPoolQuote(
-    orders: Array<{ pickup: unknown; delivery: unknown }>,
+    orders: Array<{
+      pickup: unknown;
+      delivery: unknown;
+      parcelMetadata?: unknown;
+      orderType?: string;
+      handling?: string;
+      itemDescription?: string;
+    }>,
     mobilityMethod: string,
   ) {
     let amountMinor = 0;
     let currency = 'NGN';
+    let deliveryOption: string | undefined;
+    let interstateBreakdown: unknown;
+    let interstateMessage: string | undefined;
     for (const order of orders) {
       const pickup = this.routeAddress(order.pickup as any);
       const delivery = this.routeAddress(order.delivery as any);
+      const parcel = (order.parcelMetadata ?? {}) as Record<string, any>;
       const priced = await this.pricing.quoteOpenDispatch({
         pickup,
         delivery,
         mobilityMethod,
+        deliveryOption: parcel.deliveryOption,
+        parcel: {
+          category: parcel.category ?? order.orderType,
+          handling: parcel.handling ?? order.handling,
+          declaredValue: parcel.declaredValue,
+          weightKg: parcel.weightKg,
+          dimensionsCm: parcel.dimensionsCm,
+          quantity: parcel.quantity,
+          description: parcel.description ?? order.itemDescription,
+        },
       });
       amountMinor += priced.amountMinor;
       currency = priced.currency;
+      deliveryOption = priced.deliveryOption ?? deliveryOption;
+      interstateBreakdown = priced.interstateBreakdown ?? interstateBreakdown;
+      interstateMessage = priced.interstateMessage ?? interstateMessage;
     }
-    return { amountMinor, currency };
+    return {
+      amountMinor,
+      currency,
+      deliveryOption,
+      interstateBreakdown,
+      interstateMessage,
+    };
   }
 
   private eligible(order: any) {

@@ -73,6 +73,17 @@ export class CreateVendorOrderDto {
     'large_truck',
   ])
   mobilityMethod?: string;
+  // Interstate v4 hub vs doorstep; omitted defaults to last_mile.
+  @IsOptional() @IsIn(['hub', 'last_mile']) deliveryOption?: string;
+  // Deprecated v3 service type; mapped onto deliveryOption.
+  @IsOptional()
+  @IsIn([
+    'standard_package',
+    'standard_express',
+    'prime_package',
+    'prime_express',
+  ])
+  interstateServiceType?: string;
   @IsOptional() @IsString() quoteReference?: string;
 }
 

@@ -85,15 +85,24 @@ describe('PricingService BAS generic book', () => {
   } as never;
 
   it('prices interstate quotes from BAS with no per-tenant setting', async () => {
+    let seen: any;
     const bas = {
-      quoteInterstate: async () => ({
-        externalReference: 'bas-q',
-        amountMinor: 540000,
-        currency: 'NGN',
-        distanceMetres: 0,
-        durationSeconds: 0,
-        expiresAt: new Date(),
-      }),
+      quoteInterstate: async (value: any) => {
+        seen = value;
+        return {
+          externalReference: 'bas-q',
+          amountMinor: 540000,
+          currency: 'NGN',
+          distanceMetres: 0,
+          durationSeconds: 0,
+          expiresAt: new Date(),
+          interstateBreakdown: {
+            deliveryOption: 'last_mile',
+            lastMileCharge: 1200,
+            pricePerKg: 2500,
+          },
+        };
+      },
       quoteLastMile: async () => {
         throw new Error('must not be called');
       },
@@ -103,6 +112,27 @@ describe('PricingService BAS generic book', () => {
     expect(quote.finalAmountMinor).toBe(540000);
     expect(created[0].pricingSettingId).toBeNull();
     expect(created[0].pricingInput.pricingSource).toBe('bas');
+    // Vendor default is doorstep; declared value is always sent.
+    expect(seen.deliveryOption).toBe('last_mile');
+    expect(seen.declaredValue).toBe(0);
+    expect(quote.deliveryOption).toBe('last_mile');
+    expect(quote.interstateBreakdown.lastMileCharge).toBe(1200);
+  });
+
+  it('requires declared value for interstate quotes', async () => {
+    const bas = {
+      quoteInterstate: async () => {
+        throw new Error('must not be called');
+      },
+      quoteLastMile: async () => {
+        throw new Error('must not be called');
+      },
+    };
+    const { service } = build(bas);
+    const { declaredValue: _omitted, ...withoutDeclared } = input as any;
+    await expect(
+      service.quoteForTenant('tenant-1', withoutDeclared as never),
+    ).rejects.toThrow(/Declared value is required/);
   });
 
   it('prices same-city quotes as BAS last-mile, default motorcycle', async () => {

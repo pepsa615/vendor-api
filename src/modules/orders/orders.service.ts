@@ -16,6 +16,7 @@ import { AuditService } from '../../common/audit/audit.service.js';
 import { PrismaService } from '../../core/database/prisma.service.js';
 import { PaymentService } from '../../integrations/payment/payment.service.js';
 import { MapsService } from '../../integrations/maps/maps.service.js';
+import { resolveDeliveryOption } from '../../integrations/pricing/bas-pricing.adapter.js';
 import type { AddressDto } from '../pricing/pricing.dto.js';
 import type {
   CreateCustomerOrderDto,
@@ -30,6 +31,10 @@ const pricingInputFor = (input: CreateVendorOrderDto) => ({
   orderType: input.orderType,
   handling: input.handling,
   declaredValue: input.declaredValue,
+  deliveryOption: resolveDeliveryOption(
+    input.deliveryOption,
+    input.interstateServiceType,
+  ),
   lengthCm: input.lengthCm,
   widthCm: input.widthCm,
   heightCm: input.heightCm,
@@ -45,7 +50,12 @@ const assertQuoteMatchesParcel = (
   const stored = quote.pricingInput as Record<string, unknown> | null;
   if (
     stored &&
-    Object.entries(expected).some(([key, value]) => stored[key] !== value)
+    Object.entries(expected).some(
+      ([key, value]) =>
+        // Quotes priced before v4 have no deliveryOption recorded.
+        !(key === 'deliveryOption' && stored[key] === undefined) &&
+        stored[key] !== value,
+    )
   )
     throw new ConflictException(
       'Parcel details changed after pricing; request a new quote',
@@ -187,6 +197,10 @@ export class OrdersService {
         weightKg: input.weightKg,
         quantity: input.quantity,
         inspectionConsent: input.inspectionConsent,
+        deliveryOption: resolveDeliveryOption(
+          input.deliveryOption,
+          input.interstateServiceType,
+        ),
       } as any,
       itemDescription: input.itemDescription?.trim() || 'Parcel',
       deliveryStatus: input.deliveryStatus,

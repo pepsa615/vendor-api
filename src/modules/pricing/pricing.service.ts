@@ -9,7 +9,10 @@ import { AuditService } from '../../common/audit/audit.service.js';
 import { PrismaService } from '../../core/database/prisma.service.js';
 import { MapsService } from '../../integrations/maps/maps.service.js';
 import type { CreateQuoteDto, UpdatePricingDto } from './pricing.dto.js';
-import { BasPricingAdapter } from '../../integrations/pricing/bas-pricing.adapter.js';
+import {
+  BasPricingAdapter,
+  resolveDeliveryOption,
+} from '../../integrations/pricing/bas-pricing.adapter.js';
 
 @Injectable()
 export class PricingService {
@@ -161,12 +164,74 @@ export class PricingService {
     );
   }
 
-  /** Open Dispatch (general pool) fare from the generic BAS last-mile book. */
+  /**
+   * Open Dispatch (general pool) fare from the generic BAS book. Interstate
+   * orders price through the interstate book with the delivery option
+   * defaulting to doorstep last-mile; same-city orders use last-mile.
+   */
   async quoteOpenDispatch(input: {
     pickup: { address: string; city: string; state: string };
     delivery: { address: string; city: string; state: string };
     mobilityMethod: string;
+    deliveryOption?: string;
+    interstateServiceType?: string;
+    parcel?: {
+      category?: string;
+      handling?: string;
+      declaredValue?: number;
+      weightKg?: number;
+      dimensionsCm?: { length: number; width: number; height: number };
+      quantity?: number;
+      description?: string;
+    };
   }) {
+    const normalize = (value: string) =>
+      value
+        .trim()
+        .toLowerCase()
+        .replace(/\s+state$/, '');
+    const interstate =
+      normalize(input.pickup.state) !== normalize(input.delivery.state) ||
+      normalize(input.pickup.city) !== normalize(input.delivery.city);
+    if (interstate) {
+      if (input.parcel?.declaredValue === undefined)
+        throw new BadRequestException(
+          'Declared value is required for interstate delivery (enter 0 if the parcel has no declared value)',
+        );
+      const quote = await this.bas.quoteInterstate({
+        pickup: input.pickup,
+        delivery: input.delivery,
+        category: input.parcel?.category ?? 'mail_parcel',
+        handling: input.parcel?.handling ?? 'GENERAL',
+        declaredValue: input.parcel.declaredValue,
+        weightKg: input.parcel?.weightKg ?? 1,
+        dimensionsCm: input.parcel?.dimensionsCm ?? {
+          length: 1,
+          width: 1,
+          height: 1,
+        },
+        quantity: input.parcel?.quantity ?? 1,
+        description: input.parcel?.description ?? '',
+        deliveryOption: resolveDeliveryOption(
+          input.deliveryOption,
+          input.interstateServiceType,
+        ),
+      });
+      return {
+        amountMinor: quote.amountMinor,
+        currency: quote.currency,
+        externalReference: quote.externalReference,
+        deliveryType: 'interstate' as const,
+        deliveryOption:
+          quote.interstateBreakdown?.deliveryOption ??
+          resolveDeliveryOption(
+            input.deliveryOption,
+            input.interstateServiceType,
+          ),
+        interstateBreakdown: quote.interstateBreakdown,
+        interstateMessage: quote.interstateBreakdown?.interstateMessage,
+      };
+    }
     const quote = await this.bas.quoteLastMile({
       pickup: input.pickup,
       delivery: input.delivery,
@@ -176,6 +241,10 @@ export class PricingService {
       amountMinor: quote.amountMinor,
       currency: quote.currency,
       externalReference: quote.externalReference,
+      deliveryType: 'last_mile' as const,
+      deliveryOption: undefined,
+      interstateBreakdown: undefined,
+      interstateMessage: undefined,
     };
   }
 
@@ -208,10 +277,17 @@ export class PricingService {
       weightKg: input.weightKg,
       quantity: input.quantity,
       mobilityMethod: input.mobilityMethod ?? 'motorcycle',
-      interstateServiceType: input.interstateServiceType ?? 'standard_package',
+      deliveryOption: resolveDeliveryOption(
+        input.deliveryOption,
+        input.interstateServiceType,
+      ),
       deliveryType: interstate ? 'interstate' : 'last_mile',
       pricingSource: 'bas',
     };
+    if (interstate && input.declaredValue === undefined)
+      throw new BadRequestException(
+        'Declared value is required for interstate delivery (enter 0 if the parcel has no declared value)',
+      );
     const basQuote = interstate
       ? await this.bas.quoteInterstate({
           pickup: { city: input.pickup.city, state: input.pickup.state },
@@ -227,7 +303,7 @@ export class PricingService {
           },
           quantity: input.quantity,
           description: input.itemDescription ?? '',
-          interstateServiceType: pricingInput.interstateServiceType,
+          deliveryOption: pricingInput.deliveryOption,
         })
       : await this.bas.quoteLastMile({
           pickup: {
@@ -254,6 +330,7 @@ export class PricingService {
         pricingInput: {
           ...pricingInput,
           basQuoteReference: basQuote.externalReference,
+          interstateBreakdown: basQuote.interstateBreakdown ?? null,
         },
         distanceMetres: basQuote.distanceMetres || route.distanceMetres,
         durationSeconds: basQuote.durationSeconds || route.durationSeconds,
@@ -265,6 +342,11 @@ export class PricingService {
         expiresAt: basQuote.expiresAt,
       },
     });
-    return quote;
+    return {
+      ...quote,
+      deliveryOption: interstate ? pricingInput.deliveryOption : undefined,
+      interstateBreakdown: basQuote.interstateBreakdown,
+      interstateMessage: basQuote.interstateBreakdown?.interstateMessage,
+    };
   }
 }
