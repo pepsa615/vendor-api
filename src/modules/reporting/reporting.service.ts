@@ -479,6 +479,7 @@ export class ReportingService {
         'Total minor',
         'Earnings minor',
         'Currency',
+        'Order date',
         'Created at',
       ],
       result.items.map((e) => [
@@ -490,6 +491,7 @@ export class ReportingService {
         e.totalAmountMinor,
         e.earningsMinor,
         e.currency,
+        e.occurredAt ? new Date(e.occurredAt).toISOString() : '',
         e.createdAt.toISOString(),
       ]),
     );

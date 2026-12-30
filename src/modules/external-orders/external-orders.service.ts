@@ -4,6 +4,7 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { PrismaService } from '../../core/database/prisma.service.js';
@@ -37,6 +38,31 @@ import {
 export const MAX_EXTERNAL_ORDER_COUNT = 1000;
 export const MAX_AMOUNT_PER_ORDER_MINOR = 100_000_000; // ₦1,000,000
 export const MAX_EXTERNAL_TOTAL_MINOR = 2_000_000_000; // ₦20,000,000
+/** Clock-skew allowance for the occurredAt future check. */
+export const OCCURRED_AT_FUTURE_SKEW_MS = 5 * 60_000;
+
+/**
+ * Business date/time of the external deliveries in a batch. Admin picks it
+ * at generation (Africa/Lagos wall time in the UI, sent as a UTC instant);
+ * it must be today or in the past. Omitted means now.
+ */
+export function parseOccurredAt(
+  body: Body,
+  now: Date = new Date(),
+): { occurredAt: Date; explicit: boolean } {
+  const raw = str(body, 'occurredAt', 'orderDateTime', 'businessDateTime');
+  if (!raw) return { occurredAt: now, explicit: false };
+  const occurredAt = new Date(raw);
+  if (Number.isNaN(occurredAt.getTime()))
+    throw new UnprocessableEntityException(
+      'occurredAt must be a valid date/time',
+    );
+  if (occurredAt.getTime() > now.getTime() + OCCURRED_AT_FUTURE_SKEW_MS)
+    throw new UnprocessableEntityException(
+      'occurredAt cannot be in the future; use today or a previous date/time',
+    );
+  return { occurredAt, explicit: true };
+}
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -179,6 +205,7 @@ export class ExternalOrdersService {
       throw new BadRequestException(
         'amountPerOrderMinor must be a positive integer within the per-order cap',
       );
+    const { occurredAt, explicit: occurredAtExplicit } = parseOccurredAt(body);
     const totalAmountMinor = count * amountPerOrderMinor;
     if (totalAmountMinor > MAX_EXTERNAL_TOTAL_MINOR)
       throw new BadRequestException(
@@ -223,7 +250,10 @@ export class ExternalOrdersService {
         existing.partnerId !== partnerId ||
         existing.dispatcherId !== dispatcherId ||
         existing.count !== count ||
-        existing.amountPerOrderMinor !== amountPerOrderMinor
+        existing.amountPerOrderMinor !== amountPerOrderMinor ||
+        (occurredAtExplicit &&
+          new Date(existing.occurredAt ?? existing.createdAt).getTime() !==
+            occurredAt.getTime())
       )
         throw new ConflictException('Idempotency key conflict');
       return this.batchResult(existing, true);
@@ -281,6 +311,7 @@ export class ExternalOrdersService {
             currency: 'NGN',
             status: 'GENERATED',
             externalReferencePrefix: prefix,
+            occurredAt,
             note,
             reason,
             idempotencyKey,
@@ -323,6 +354,7 @@ export class ExternalOrdersService {
             dispatcherId,
             riderUserId: dispatcher.riderUserId,
             revenueSharePct: revenueSharePct.toFixed(2),
+            occurredAt,
             createdById: actorId,
           })),
         });
@@ -341,6 +373,7 @@ export class ExternalOrdersService {
               count,
               amountPerOrderMinor,
               totalAmountMinor,
+              occurredAt: occurredAt.toISOString(),
               reason,
             },
           },
@@ -432,7 +465,7 @@ export class ExternalOrdersService {
             },
           },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
@@ -470,7 +503,7 @@ export class ExternalOrdersService {
     const [items, total] = await this.db.$transaction([
       this.db.externalOrderBatch.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
@@ -502,13 +535,23 @@ export class ExternalOrdersService {
     const [items, total] = await this.db.$transaction([
       this.db.externalSettlement.findMany({
         where,
+        include: { batch: { select: { occurredAt: true } } },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
       this.db.externalSettlement.count({ where }),
     ]);
-    return { items, total, page, pageSize, asOf: new Date().toISOString() };
+    return {
+      items: items.map((item: any) => ({
+        ...item,
+        batchOccurredAt: item.batch?.occurredAt ?? null,
+      })),
+      total,
+      page,
+      pageSize,
+      asOf: new Date().toISOString(),
+    };
   }
 
   async listDispatchers(query: URLSearchParams) {
@@ -903,7 +946,9 @@ export class ExternalOrdersService {
         const lines = await tx.externalSettlementLine.findMany({
           where: { settlementId },
           include: {
-            order: { select: { id: true, generationBatchId: true } },
+            order: {
+              select: { id: true, generationBatchId: true, occurredAt: true },
+            },
           },
         });
         const orderIds = lines.map((line: any) => line.orderId);
@@ -911,6 +956,24 @@ export class ExternalOrdersService {
           where: { id: { in: orderIds } },
           data: { paymentStatus: 'PAID' },
         });
+        const batchOccurredAt = settlement.batchId
+          ? ((
+              await tx.externalOrderBatch.findUnique({
+                where: { id: settlement.batchId },
+                select: { occurredAt: true },
+              })
+            )?.occurredAt ?? null)
+          : null;
+        const entryOccurredAt =
+          batchOccurredAt ??
+          lines
+            .map((line: any) => line.order.occurredAt)
+            .filter(Boolean)
+            .sort(
+              (a: Date, b: Date) =>
+                new Date(a).getTime() - new Date(b).getTime(),
+            )[0] ??
+          null;
         await tx.vendorSettlementEntry.upsert({
           where: {
             tenantId_source_sourceReference: {
@@ -922,6 +985,7 @@ export class ExternalOrdersService {
           update: {
             status: 'COMPLETED',
             paymentReference,
+            occurredAt: entryOccurredAt,
             completedAt: new Date(),
           },
           create: {
@@ -936,6 +1000,7 @@ export class ExternalOrdersService {
             currency: settlement.currency,
             status: 'COMPLETED',
             paymentReference,
+            occurredAt: entryOccurredAt,
             completedAt: new Date(),
           },
         });
@@ -1045,7 +1110,7 @@ export class ExternalOrdersService {
       source: 'EXTERNAL_PARTNER',
       ...(fromDate || toDate
         ? {
-            createdAt: {
+            occurredAt: {
               ...(fromDate ? { gte: fromDate } : {}),
               ...(toDate ? { lt: toDate } : {}),
             },
@@ -1063,7 +1128,7 @@ export class ExternalOrdersService {
             },
           },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),

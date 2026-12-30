@@ -419,6 +419,7 @@ model Order {
   dispatcherId    String?                @db.Uuid
   riderUserId     String?                @db.Uuid
   revenueSharePct Decimal?               @db.Decimal(5, 2)
+  occurredAt      DateTime?
   createdById     String?
   acceptedAt      DateTime?
   cancelledAt     DateTime?
@@ -927,6 +928,7 @@ model VendorSettlementEntry {
   currency         String                @default("NGN")
   status           SettlementEntryStatus @default(PENDING)
   paymentReference String?
+  occurredAt       DateTime?
   createdAt        DateTime              @default(now())
   completedAt      DateTime?
   vendor           Vendor                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
@@ -954,6 +956,7 @@ model ExternalOrderBatch {
   settledCount            Int                      @default(0)
   settledAmountMinor      Int                      @default(0)
   externalReferencePrefix String?
+  occurredAt              DateTime?
   note                    String?
   reason                  String
   idempotencyKey          String?                  @unique
@@ -967,6 +970,7 @@ model ExternalOrderBatch {
 
   @@index([tenantId, partnerId, createdAt])
   @@index([tenantId, status, createdAt])
+  @@index([tenantId, occurredAt])
   @@map("external_order_batches")
 }
 

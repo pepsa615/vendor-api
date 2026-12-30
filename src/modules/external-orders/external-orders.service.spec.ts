@@ -1,7 +1,10 @@
 import { HttpException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { PaymentOutcomeUnknownError } from '../../integrations/payment/payment.service.js';
-import { ExternalOrdersService } from './external-orders.service.js';
+import {
+  ExternalOrdersService,
+  parseOccurredAt,
+} from './external-orders.service.js';
 
 const VENDOR = '11111111-1111-4111-8111-111111111111';
 const DISPATCHER = '22222222-2222-4222-8222-222222222222';
@@ -108,12 +111,14 @@ function fakeDb() {
       findMany: vi.fn(async () => [state.dispatcher]),
     },
     externalOrderBatch: {
-      findUnique: vi.fn(
-        async ({ where }: any) =>
-          state.batches.find(
-            (row: any) => row.idempotencyKey === where.idempotencyKey,
-          ) ?? null,
-      ),
+      findUnique: vi.fn(async ({ where }: any) => {
+        const row = where.id
+          ? state.batches.find((item: any) => item.id === where.id)
+          : state.batches.find(
+              (item: any) => item.idempotencyKey === where.idempotencyKey,
+            );
+        return row ? { ...row } : null;
+      }),
       findFirst: vi.fn(async ({ where }: any) => {
         const row = state.batches.find(
           (item: any) =>
@@ -222,8 +227,23 @@ function fakeDb() {
           data,
         ),
       ),
-      findMany: vi.fn(async () =>
-        state.settlements.map((row: any) => ({ ...row })),
+      findMany: vi.fn(async ({ include }: any = {}) =>
+        state.settlements.map((row: any) => ({
+          ...row,
+          ...(include?.batch
+            ? {
+                batch: state.batches.find(
+                  (batch: any) => batch.id === row.batchId,
+                )
+                  ? {
+                      occurredAt: state.batches.find(
+                        (batch: any) => batch.id === row.batchId,
+                      ).occurredAt,
+                    }
+                  : null,
+              }
+            : {}),
+        })),
       ),
       count: vi.fn(async () => state.settlements.length),
     },
@@ -340,6 +360,86 @@ describe('ExternalOrdersService', () => {
     await expect(
       service.generate('admin-1', 'gen-2', { ...generateBody, count: 1001 }),
     ).rejects.toThrow('count must be');
+  });
+
+  it('rejects a future occurredAt with 422 and accepts today/past', async () => {
+    const now = new Date('2026-12-30T14:10:00.000Z');
+    expect(parseOccurredAt({}, now)).toEqual({
+      occurredAt: now,
+      explicit: false,
+    });
+    expect(
+      parseOccurredAt(
+        { occurredAt: '2026-12-29T09:30:00.000Z' },
+        now,
+      ).occurredAt.toISOString(),
+    ).toBe('2026-12-29T09:30:00.000Z');
+    // Within 5-minute clock skew is allowed.
+    expect(
+      parseOccurredAt({ occurredAt: '2026-12-30T14:14:00.000Z' }, now).explicit,
+    ).toBe(true);
+    try {
+      parseOccurredAt({ occurredAt: '2026-12-31T00:00:00.000Z' }, now);
+      expect.unreachable();
+    } catch (error: any) {
+      expect(error.getStatus()).toBe(422);
+      expect(error.message).toContain('cannot be in the future');
+    }
+    expect(() => parseOccurredAt({ occurredAt: 'not-a-date' }, now)).toThrow(
+      'valid date/time',
+    );
+    const { service, state } = setup();
+    await expect(
+      service.generate('admin-1', 'gen-future', {
+        ...generateBody,
+        occurredAt: new Date(Date.now() + 86_400_000).toISOString(),
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+    expect(state.batches).toHaveLength(0);
+  });
+
+  it('stores occurredAt on batch, orders and settlement entry', async () => {
+    const { service, state } = setup();
+    const occurredAt = '2026-12-28T08:15:00.000Z';
+    const batch: any = await service.generate('admin-1', 'gen-dated', {
+      ...generateBody,
+      count: 3,
+      occurredAt,
+    });
+    expect(new Date(batch.occurredAt).toISOString()).toBe(occurredAt);
+    expect(
+      state.orders.every(
+        (order: any) => new Date(order.occurredAt).toISOString() === occurredAt,
+      ),
+    ).toBe(true);
+    const settlement: any = await service.createSettlement(
+      'admin-1',
+      'settle-dated',
+      {
+        vendorId: VENDOR,
+        partnerId: 'partner-gig',
+        batchId: batch.id,
+        quantity: 2,
+        fundingReference: 'GIG-PAY-DATED',
+        reason: 'dated settlement',
+      },
+    );
+    expect(settlement.status).toBe('COMPLETED');
+    expect(new Date(state.entries[0].occurredAt).toISOString()).toBe(
+      occurredAt,
+    );
+    const listed: any = await service.listSettlements(new URLSearchParams());
+    expect(new Date(listed.items[0].batchOccurredAt).toISOString()).toBe(
+      occurredAt,
+    );
+    // Default (omitted) occurredAt is approximately now.
+    const undated: any = await service.generate('admin-1', 'gen-now', {
+      ...generateBody,
+      count: 1,
+    });
+    expect(
+      Math.abs(Date.now() - new Date(undated.occurredAt).getTime()),
+    ).toBeLessThan(60_000);
   });
 
   it('settles partially with server-side total, then the remainder; double-settle is blocked', async () => {
