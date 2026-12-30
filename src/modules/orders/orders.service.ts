@@ -111,7 +111,12 @@ export function orderListWhere(tenantId: string, query: OrderListQueryDto) {
   return {
     tenantId,
     ...(query.source && query.source !== 'ALL'
-      ? { source: query.source }
+      ? {
+          source: query.source as
+            | 'VENDOR_DIRECT'
+            | 'CUSTOMER_LINK'
+            | 'EXTERNAL_PARTNER',
+        }
       : query.source === 'ALL' || query.partnerId
         ? {}
         : { source: { not: 'EXTERNAL_PARTNER' } }),
