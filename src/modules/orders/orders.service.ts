@@ -121,7 +121,18 @@ export function orderListWhere(tenantId: string, query: OrderListQueryDto) {
         ? {}
         : { source: { not: 'EXTERNAL_PARTNER' } }),
     ...(query.partnerId ? { partnerId: query.partnerId } : {}),
-    ...(query.status ? { status: query.status } : {}),
+    ...(query.status
+      ? {
+          status: query.status as
+            | 'DRAFT'
+            | 'RECORDED'
+            | 'READY'
+            | 'PENDING_PAYMENT'
+            | 'PENDING_ACCEPTANCE'
+            | 'ACCEPTED'
+            | 'CANCELLED',
+        }
+      : {}),
     ...(and.length ? { AND: and } : {}),
   };
 }
