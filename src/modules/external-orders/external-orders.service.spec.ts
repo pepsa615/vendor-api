@@ -55,21 +55,33 @@ function fakeDb() {
     );
     return { ...line, settlement: { status: settlement?.status } };
   };
-  const matchOrder = (order: any, where: any = {}) => {
+  const matchOrder = (order: any, where: any = {}): boolean => {
     for (const [key, value] of Object.entries(where)) {
-      if (key === 'externalSettlementLine') {
-        const line = lineFor(order.id);
-        if (value === null && line) return false;
-        if (
-          value &&
-          typeof value === 'object' &&
-          (value as any).settlement?.status &&
-          line?.settlement?.status !== (value as any).settlement.status
-        )
+      if (key === 'AND') {
+        if (!(value as any[]).every((clause) => matchOrder(order, clause)))
           return false;
         continue;
       }
-      if (key === 'OR') continue;
+      if (key === 'OR') {
+        // Search OR clauses are ignored (no search in these tests); the
+        // settlementState=unsettled OR is matched for real.
+        const clauses = value as any[];
+        if (clauses.some((clause) => 'externalSettlementLine' in clause)) {
+          if (!clauses.some((clause) => matchOrder(order, clause)))
+            return false;
+        }
+        continue;
+      }
+      if (key === 'externalSettlementLine') {
+        const line = lineFor(order.id);
+        if (value === null && line) return false;
+        const wanted = (value as any)?.settlement?.status;
+        if (wanted && typeof wanted === 'object' && 'in' in wanted) {
+          if (!line || !wanted.in.includes(line.settlement?.status))
+            return false;
+        } else if (wanted && line?.settlement?.status !== wanted) return false;
+        continue;
+      }
       if (value && typeof value === 'object' && 'in' in (value as any)) {
         if (!(value as any).in.includes(order[key])) return false;
         continue;
@@ -227,6 +239,18 @@ function fakeDb() {
           data,
         ),
       ),
+      // Atomic check-and-set (synchronous body, like a single SQL UPDATE):
+      // this is what makes the CAS tests meaningful.
+      updateMany: vi.fn(({ where, data }: any) => {
+        const row = state.settlements.find((item: any) => item.id === where.id);
+        if (!row) return Promise.resolve({ count: 0 });
+        if (where.status?.not && row.status === where.status.not)
+          return Promise.resolve({ count: 0 });
+        if (typeof where.status === 'string' && row.status !== where.status)
+          return Promise.resolve({ count: 0 });
+        applyUpdate(row, data);
+        return Promise.resolve({ count: 1 });
+      }),
       findMany: vi.fn(async ({ include }: any = {}) =>
         state.settlements.map((row: any) => ({
           ...row,
@@ -630,5 +654,251 @@ describe('ExternalOrdersService', () => {
       new URLSearchParams({ vendorId: VENDOR, settled: 'false' }),
     );
     expect(unsettled.total).toBe(75);
+  });
+
+  it('concurrent completion increments batch counters exactly once (CAS)', async () => {
+    // First attempt fails definitively so the settlement sits FAILED with
+    // its orders claimed; then two retries race and both credits succeed.
+    let calls = 0;
+    let releaseCredits!: () => void;
+    const creditBarrier = new Promise<void>((resolve) => {
+      releaseCredits = resolve;
+    });
+    const { service, state } = setup(async () => {
+      calls += 1;
+      if (calls === 1) throw new HttpException('wallet not found', 404);
+      await creditBarrier;
+      return { entry_id: 'pay-entry-race', status: 'settled' };
+    });
+    const batch: any = await service.generate('admin-1', 'gen-race', {
+      ...generateBody,
+      count: 31,
+      amountPerOrderMinor: 55_000,
+    });
+    const failed: any = await service.createSettlement('admin-1', 's-race', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      batchId: batch.id,
+      quantity: 31,
+      fundingReference: 'FUND-RACE',
+      reason: 'race',
+    });
+    expect(failed.status).toBe('FAILED');
+
+    const first = service.retrySettlement('admin-1', failed.id);
+    const second = service.retrySettlement('admin-1', failed.id);
+    // Let both attempts pass the status check and reach the credit call.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseCredits();
+    const results: any[] = await Promise.all([first, second]);
+    expect(results.every((row) => row.status === 'COMPLETED')).toBe(true);
+    expect(results.filter((row) => row.replayed)).toHaveLength(1);
+    // 31 x ₦550 exactly once — never 62 / ₦34,100.
+    expect(state.batches[0]).toMatchObject({
+      status: 'SETTLED',
+      claimedCount: 31,
+      settledCount: 31,
+      settledAmountMinor: 31 * 55_000,
+    });
+    expect(state.entries).toHaveLength(1);
+    expect(
+      state.orders.filter((order: any) => order.paymentStatus === 'PAID'),
+    ).toHaveLength(31);
+    expect(
+      state.audits.filter(
+        (audit: any) => audit.action === 'admin.external_settlement.completed',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('a losing concurrent attempt cannot flip COMPLETED back to FAILED', async () => {
+    let calls = 0;
+    const { service, state } = setup(async () => {
+      calls += 1;
+      if (calls === 1) throw new PaymentOutcomeUnknownError();
+      if (calls === 2) return { entry_id: 'pay-win', status: 'settled' };
+      // Loser: only fail after the winner has completed.
+      for (
+        let i = 0;
+        i < 200 && state.settlements[0].status !== 'COMPLETED';
+        i++
+      )
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      throw new HttpException('wallet not found', 404);
+    });
+    await service.generate('admin-1', 'gen-loser', {
+      ...generateBody,
+      count: 4,
+    });
+    const pending: any = await service.createSettlement('admin-1', 's-loser', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      quantity: 4,
+      fundingReference: 'FUND-LOSER',
+      reason: 'loser',
+    });
+    expect(pending.status).toBe('PENDING');
+    const results: any[] = await Promise.all([
+      service.retrySettlement('admin-1', pending.id),
+      service.retrySettlement('admin-1', pending.id),
+    ]);
+    expect(results.every((row) => row.status === 'COMPLETED')).toBe(true);
+    expect(state.settlements[0].status).toBe('COMPLETED');
+    expect(state.batches[0].settledCount).toBe(4);
+    expect(state.batches[0].settledAmountMinor).toBe(40_000);
+  });
+
+  it('claimed pending/failed orders are visible distinctly from available', async () => {
+    let calls = 0;
+    const { service } = setup(async () => {
+      calls += 1;
+      if (calls === 1) throw new HttpException('wallet not found', 404);
+      if (calls === 2) throw new PaymentOutcomeUnknownError();
+      return { entry_id: 'pay-ok', status: 'settled' };
+    });
+    const batch: any = await service.generate('admin-1', 'gen-claimed', {
+      ...generateBody,
+      count: 10,
+    });
+    await service.createSettlement('admin-1', 's-failed', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      batchId: batch.id,
+      quantity: 3,
+      fundingReference: 'F1',
+      reason: 'will fail',
+    });
+    await service.createSettlement('admin-1', 's-pending', {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      batchId: batch.id,
+      quantity: 2,
+      fundingReference: 'F2',
+      reason: 'will pend',
+    });
+
+    const list = (params: Record<string, string>) =>
+      service.listOrders(
+        new URLSearchParams({ vendorId: VENDOR, pageSize: '100', ...params }),
+      ) as Promise<any>;
+    expect((await list({ settlementState: 'available' })).total).toBe(5);
+    expect((await list({ settled: 'false' })).total).toBe(5);
+    const claimedFailed = await list({ settlementState: 'claimed_failed' });
+    expect(claimedFailed.total).toBe(3);
+    expect(claimedFailed.items[0]).toMatchObject({
+      settlementClaimStatus: 'FAILED',
+      availableForSettlement: false,
+    });
+    const claimedPending = await list({ settlementState: 'claimed_pending' });
+    expect(claimedPending.total).toBe(2);
+    expect(claimedPending.items[0].settlementClaimStatus).toBe('PENDING');
+    expect((await list({ settlementState: 'claimed' })).total).toBe(5);
+    const unsettled = await list({ settlementState: 'unsettled' });
+    expect(unsettled.total).toBe(10);
+    expect(unsettled.totalAmountMinor).toBe(100_000);
+    await expect(list({ settlementState: 'bogus' })).rejects.toThrow(
+      'settlementState must be one of',
+    );
+
+    const batches: any = await service.listBatches(
+      new URLSearchParams({ vendorId: VENDOR }),
+    );
+    expect(batches.items[0]).toMatchObject({
+      count: 10,
+      settledCount: 0,
+      claimedCount: 5,
+      availableCount: 5,
+      availableAmountMinor: 50_000,
+      claimedUnsettledCount: 5,
+      claimedUnsettledAmountMinor: 50_000,
+      unsettledCount: 10,
+      unsettledAmountMinor: 100_000,
+    });
+  });
+
+  it('idempotency replay with a different payload conflicts (settlement + generate)', async () => {
+    const { service, state } = setup();
+    const batch: any = await service.generate('admin-1', 'gen-idem', {
+      ...generateBody,
+      count: 10,
+      note: 'original note',
+    });
+    // Generate: same key, different note/prefix/partnerName conflicts.
+    await expect(
+      service.generate('admin-1', 'gen-idem', {
+        ...generateBody,
+        count: 10,
+        note: 'different note',
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+    await expect(
+      service.generate('admin-1', 'gen-idem', {
+        ...generateBody,
+        count: 10,
+        note: 'original note',
+        partnerName: 'Other Partner',
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+
+    const settlement: any = await service.createSettlement(
+      'admin-1',
+      's-idem',
+      {
+        vendorId: VENDOR,
+        partnerId: 'partner-gig',
+        batchId: batch.id,
+        quantity: 4,
+        fundingReference: 'FUND-IDEM',
+        reason: 'settle four',
+      },
+    );
+    expect(settlement.status).toBe('COMPLETED');
+    const replayBody = {
+      vendorId: VENDOR,
+      partnerId: 'partner-gig',
+      batchId: batch.id,
+      fundingReference: 'FUND-IDEM',
+      reason: 'settle four',
+    };
+    // Identical replay returns the original.
+    const replay: any = await service.createSettlement('admin-1', 's-idem', {
+      ...replayBody,
+      quantity: 4,
+    });
+    expect(replay).toMatchObject({ id: settlement.id, replayed: true });
+    // Different quantity / batch / vendor / order set all conflict, and
+    // none of them claims or credits anything new.
+    await expect(
+      service.createSettlement('admin-1', 's-idem', {
+        ...replayBody,
+        quantity: 5,
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+    await expect(
+      service.createSettlement('admin-1', 's-idem', {
+        ...replayBody,
+        batchId: '44444444-4444-4444-8444-444444444444',
+        quantity: 4,
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+    await expect(
+      service.createSettlement('admin-1', 's-idem', {
+        ...replayBody,
+        vendorId: '55555555-5555-4555-8555-555555555555',
+        quantity: 4,
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+    const otherOrderIds = state.orders
+      .filter((order: any) => order.paymentStatus === 'NOT_REQUIRED')
+      .slice(0, 4)
+      .map((order: any) => order.id);
+    await expect(
+      service.createSettlement('admin-1', 's-idem', {
+        ...replayBody,
+        orderIds: otherOrderIds,
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+    expect(state.settlements).toHaveLength(1);
+    expect(state.batches[0].settledCount).toBe(4);
   });
 });

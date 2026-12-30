@@ -186,6 +186,14 @@ export function presentOrder(order: any) {
       : line.settlement?.status === 'COMPLETED'
         ? 'SETTLED'
         : 'PENDING_SETTLEMENT',
+    // Claimed-by-PENDING vs claimed-by-FAILED, for consumers that must not
+    // conflate "available to settle" with "already claimed".
+    settlementClaimStatus: !line
+      ? null
+      : line.settlement?.status === 'COMPLETED'
+        ? 'COMPLETED'
+        : (line.settlement?.status ?? 'PENDING'),
+    availableForSettlement: !line,
     settlementId: line?.settlementId ?? null,
   };
 }

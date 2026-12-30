@@ -116,11 +116,22 @@ export function riderEarningsMinor(
 
 function serializeBatch(batch: any) {
   if (!batch) return batch;
+  // Three disjoint buckets that always sum to the batch:
+  //   settled + claimedUnsettled (claimed by a PENDING/FAILED settlement)
+  //   + available (not yet claimed) = count, and likewise for amounts.
+  // "Unsettled" alone is ambiguous — it is claimedUnsettled + available —
+  // so consumers must label which bucket they show.
+  const claimedUnsettledCount = batch.claimedCount - batch.settledCount;
+  const availableCount = batch.count - batch.claimedCount;
   return {
     ...batch,
     revenueSharePct: Number(batch.revenueSharePct),
     unsettledCount: batch.count - batch.settledCount,
-    availableCount: batch.count - batch.claimedCount,
+    availableCount,
+    availableAmountMinor: availableCount * batch.amountPerOrderMinor,
+    claimedUnsettledCount,
+    claimedUnsettledAmountMinor:
+      claimedUnsettledCount * batch.amountPerOrderMinor,
     unsettledAmountMinor: batch.totalAmountMinor - batch.settledAmountMinor,
   };
 }
@@ -145,6 +156,15 @@ function serializeOrder(order: any) {
       : line.settlement?.status === 'COMPLETED'
         ? 'SETTLED'
         : 'PENDING_SETTLEMENT',
+    // Distinguishes claimed-but-not-completed orders (invisible to a plain
+    // "unsettled" list) from orders still available to claim. A FAILED
+    // claim stays claimed until its settlement is retried to completion.
+    settlementClaimStatus: !line
+      ? null
+      : line.settlement?.status === 'COMPLETED'
+        ? 'COMPLETED'
+        : (line.settlement?.status ?? 'PENDING'),
+    availableForSettlement: !line,
     settlementId: line?.settlementId ?? null,
   };
 }
@@ -241,21 +261,44 @@ export class ExternalOrdersService {
           )
         : Array.from({ length: count }, () => undefined));
 
-    const existing = await this.db.externalOrderBatch.findUnique({
-      where: { idempotencyKey },
-    });
-    if (existing) {
+    const assertGenerateReplayMatches = async (existing: any) => {
       if (
         existing.tenantId !== vendorId ||
         existing.partnerId !== partnerId ||
+        existing.partnerName !== partnerName ||
         existing.dispatcherId !== dispatcherId ||
         existing.count !== count ||
         existing.amountPerOrderMinor !== amountPerOrderMinor ||
+        (existing.externalReferencePrefix ?? undefined) !== prefix ||
+        (existing.note ?? undefined) !== note ||
         (occurredAtExplicit &&
           new Date(existing.occurredAt ?? existing.createdAt).getTime() !==
             occurredAt.getTime())
       )
         throw new ConflictException('Idempotency key conflict');
+      if (rawReferences) {
+        const orders = await this.db.order.findMany({
+          where: { generationBatchId: existing.id },
+          select: { externalReference: true },
+          orderBy: { createdAt: 'asc' },
+        });
+        const stored = orders.map((order: any) => order.externalReference);
+        if (
+          stored.length !== rawReferences.length ||
+          stored.some(
+            (reference: string, index: number) =>
+              reference !== rawReferences[index],
+          )
+        )
+          throw new ConflictException('Idempotency key conflict');
+      }
+    };
+
+    const existing = await this.db.externalOrderBatch.findUnique({
+      where: { idempotencyKey },
+    });
+    if (existing) {
+      await assertGenerateReplayMatches(existing);
       return this.batchResult(existing, true);
     }
 
@@ -386,7 +429,10 @@ export class ExternalOrdersService {
         const replay = await this.db.externalOrderBatch.findUnique({
           where: { idempotencyKey },
         });
-        if (replay) return this.batchResult(replay, true);
+        if (replay) {
+          await assertGenerateReplayMatches(replay);
+          return this.batchResult(replay, true);
+        }
         throw new ConflictException(
           'An external reference already exists for this vendor and partner',
         );
@@ -418,6 +464,7 @@ export class ExternalOrdersService {
     const status = query.get('status')?.trim() || undefined;
     const paymentStatus = query.get('paymentStatus')?.trim() || undefined;
     const settled = query.get('settled')?.trim() || undefined;
+    const settlementState = query.get('settlementState')?.trim() || undefined;
     const search = query.get('search')?.trim() || undefined;
     if (batchId) requireUuid(batchId, 'batchId');
     if (dispatcherId) requireUuid(dispatcherId, 'dispatcherId');
@@ -430,6 +477,62 @@ export class ExternalOrdersService {
       throw new BadRequestException('Invalid paymentStatus filter');
     if (settled && !['true', 'false'].includes(settled))
       throw new BadRequestException('settled must be true or false');
+    // settlementState is the precise filter; settled=true/false is kept for
+    // compatibility (false = available/unclaimed only, NOT all unsettled).
+    //   available        no settlement line yet (claimable)
+    //   claimed_pending  claimed by a PENDING settlement
+    //   claimed_failed   claimed by a FAILED settlement (retry that one)
+    //   claimed          claimed_pending + claimed_failed
+    //   unsettled        available + claimed (everything not COMPLETED)
+    //   settled          claimed by a COMPLETED settlement
+    const settlementStates = [
+      'available',
+      'claimed_pending',
+      'claimed_failed',
+      'claimed',
+      'unsettled',
+      'settled',
+    ];
+    if (settlementState && !settlementStates.includes(settlementState))
+      throw new BadRequestException(
+        `settlementState must be one of ${settlementStates.join(', ')}`,
+      );
+    if (settled && settlementState)
+      throw new BadRequestException(
+        'Provide settled or settlementState, not both',
+      );
+    const lineStatus = (status: string) => ({
+      externalSettlementLine: { settlement: { status } },
+    });
+    const settlementWhere =
+      settlementState === 'available' || settled === 'false'
+        ? { externalSettlementLine: null }
+        : settlementState === 'settled' || settled === 'true'
+          ? lineStatus('COMPLETED')
+          : settlementState === 'claimed_pending'
+            ? lineStatus('PENDING')
+            : settlementState === 'claimed_failed'
+              ? lineStatus('FAILED')
+              : settlementState === 'claimed'
+                ? {
+                    externalSettlementLine: {
+                      settlement: { status: { in: ['PENDING', 'FAILED'] } },
+                    },
+                  }
+                : settlementState === 'unsettled'
+                  ? {
+                      OR: [
+                        { externalSettlementLine: null },
+                        {
+                          externalSettlementLine: {
+                            settlement: {
+                              status: { in: ['PENDING', 'FAILED'] },
+                            },
+                          },
+                        },
+                      ],
+                    }
+                  : {};
     const where: any = {
       ...this.tenantWhere(query, scopedVendorIds),
       source: 'EXTERNAL_PARTNER',
@@ -439,11 +542,10 @@ export class ExternalOrdersService {
       ...(riderUserId ? { riderUserId } : {}),
       ...(status ? { status } : {}),
       ...(paymentStatus ? { paymentStatus } : {}),
-      ...(settled === 'true'
-        ? { externalSettlementLine: { settlement: { status: 'COMPLETED' } } }
-        : settled === 'false'
-          ? { externalSettlementLine: null }
-          : {}),
+      // AND-wrapped so the unsettled OR cannot collide with search's OR.
+      ...(Object.keys(settlementWhere).length
+        ? { AND: [settlementWhere] }
+        : {}),
       ...(search
         ? {
             OR: [
@@ -663,17 +765,37 @@ export class ExternalOrdersService {
         'Provide orderIds, quantity, or batchId to select orders to settle',
       );
 
-    const existing = await this.db.externalSettlement.findUnique({
-      where: { idempotencyKey },
-    });
-    if (existing) {
+    // Same key must mean same payload: a replay asking for a different
+    // vendor/partner/batch/quantity/order set is a conflict, never a
+    // silent return of (or second attempt on) the original settlement.
+    const assertSettlementReplayMatches = async (existing: any) => {
       if (
         existing.tenantId !== vendorId ||
         existing.partnerId !== partnerId ||
         existing.fundingReference !== fundingReference ||
-        (existing.batchId ?? undefined) !== batchId
+        (existing.batchId ?? undefined) !== batchId ||
+        (quantity !== undefined && existing.orderCount !== quantity) ||
+        (orderIds !== undefined && existing.orderCount !== orderIds.length)
       )
         throw new ConflictException('Idempotency key conflict');
+      if (orderIds !== undefined) {
+        const lines = await this.db.externalSettlementLine.findMany({
+          where: { settlementId: existing.id },
+        });
+        const claimed = new Set(lines.map((line: any) => line.orderId));
+        if (
+          claimed.size !== orderIds.length ||
+          orderIds.some((id) => !claimed.has(id))
+        )
+          throw new ConflictException('Idempotency key conflict');
+      }
+    };
+
+    const existing = await this.db.externalSettlement.findUnique({
+      where: { idempotencyKey },
+    });
+    if (existing) {
+      await assertSettlementReplayMatches(existing);
       if (existing.status === 'COMPLETED')
         return { ...existing, replayed: true };
       // Same admin idempotency key after an unknown/failed attempt: reconcile
@@ -830,8 +952,12 @@ export class ExternalOrdersService {
         const replay = await this.db.externalSettlement.findUnique({
           where: { idempotencyKey },
         });
-        if (replay)
+        if (replay) {
+          await assertSettlementReplayMatches(replay);
+          if (replay.status === 'COMPLETED')
+            return { ...replay, replayed: true };
           return this.attemptSettlementCredit(replay.id, actorId, requestId);
+        }
         throw new ConflictException(
           'One or more orders were already claimed by another settlement',
         );
@@ -868,10 +994,20 @@ export class ExternalOrdersService {
     if (settlement.status === 'COMPLETED')
       return { ...settlement, replayed: true };
 
-    await this.db.externalSettlement.update({
-      where: { id: settlementId },
+    // Conditional claim of this attempt: if a concurrent attempt already
+    // completed the settlement, do not resurrect it to PENDING or count
+    // another attempt — replay the completed row instead.
+    const claimedAttempt = await this.db.externalSettlement.updateMany({
+      where: { id: settlementId, status: { not: 'COMPLETED' } },
       data: { attempts: { increment: 1 }, lastError: null, status: 'PENDING' },
     });
+    if (claimedAttempt.count === 0) {
+      const current = await this.db.externalSettlement.findUnique({
+        where: { id: settlementId },
+      });
+      if (!current) throw new NotFoundException('Settlement not found');
+      return { ...current, replayed: true };
+    }
 
     const creditKey = `external-settlement:${settlementId}`;
     let credit: any;
@@ -902,13 +1038,25 @@ export class ExternalOrdersService {
         isPaymentOutcomeUnknown(error) || status === undefined || status >= 500;
       const message =
         error instanceof Error ? error.message : 'Settlement credit failed';
+      // Conditional on not-COMPLETED: a concurrent attempt may have won
+      // while this one was in flight; its COMPLETED state (and the batch
+      // counters it incremented) must never be overwritten by a loser.
+      const settleLoser = async () => {
+        const current = await this.db.externalSettlement.findUnique({
+          where: { id: settlementId },
+        });
+        return current?.status === 'COMPLETED'
+          ? { ...current, replayed: true, outcomeUnknown: false }
+          : null;
+      };
       if (unknown) {
         // Provider may have credited. Stay PENDING; retry reconciles with
         // the same Pay idempotency key. Never report FAILED on timeout.
-        const pending = await this.db.externalSettlement.update({
-          where: { id: settlementId },
+        const pending = await this.db.externalSettlement.updateMany({
+          where: { id: settlementId, status: { not: 'COMPLETED' } },
           data: { status: 'PENDING', lastError: message },
         });
+        if (pending.count === 0) return settleLoser();
         await this.audit(
           settlement.tenantId,
           actorId,
@@ -917,12 +1065,16 @@ export class ExternalOrdersService {
           requestId,
           { message },
         );
-        return { ...pending, outcomeUnknown: true };
+        const current = await this.db.externalSettlement.findUnique({
+          where: { id: settlementId },
+        });
+        return { ...current, outcomeUnknown: true };
       }
-      const failed = await this.db.externalSettlement.update({
-        where: { id: settlementId },
+      const failed = await this.db.externalSettlement.updateMany({
+        where: { id: settlementId, status: { not: 'COMPLETED' } },
         data: { status: 'FAILED', lastError: message },
       });
+      if (failed.count === 0) return settleLoser();
       await this.audit(
         settlement.tenantId,
         actorId,
@@ -931,7 +1083,10 @@ export class ExternalOrdersService {
         requestId,
         { message, status },
       );
-      return { ...failed, outcomeUnknown: false };
+      const current = await this.db.externalSettlement.findUnique({
+        where: { id: settlementId },
+      });
+      return { ...current, outcomeUnknown: false };
     }
 
     const paymentReference = String(
@@ -939,10 +1094,30 @@ export class ExternalOrdersService {
     );
     const completed = await this.db.$transaction(
       async (tx: any) => {
-        const current = await tx.externalSettlement.findUnique({
-          where: { id: settlementId },
+        // Compare-and-swap completion, FIRST in the transaction: only the
+        // attempt that flips status to COMPLETED may mark orders PAID and
+        // increment batch settledCount/settledAmountMinor. Concurrent
+        // retries/completions lose the CAS (count 0) and replay the row,
+        // so batch counters can never be incremented twice for one
+        // settlement. (The old read-check-then-increment let two
+        // concurrent transactions both pass the check under READ
+        // COMMITTED and both increment.)
+        const completedAt = new Date();
+        const won = await tx.externalSettlement.updateMany({
+          where: { id: settlementId, status: { not: 'COMPLETED' } },
+          data: {
+            status: 'COMPLETED',
+            paymentReference,
+            lastError: null,
+            completedAt,
+          },
         });
-        if (current.status === 'COMPLETED') return current;
+        if (won.count === 0) {
+          const current = await tx.externalSettlement.findUnique({
+            where: { id: settlementId },
+          });
+          return { ...current, replayed: true };
+        }
         const lines = await tx.externalSettlementLine.findMany({
           where: { settlementId },
           include: {
@@ -1038,14 +1213,8 @@ export class ExternalOrdersService {
             });
           }
         }
-        const done = await tx.externalSettlement.update({
+        const done = await tx.externalSettlement.findUnique({
           where: { id: settlementId },
-          data: {
-            status: 'COMPLETED',
-            paymentReference,
-            lastError: null,
-            completedAt: new Date(),
-          },
         });
         await tx.auditEvent.create({
           data: {
