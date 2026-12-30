@@ -79,6 +79,117 @@ const assertQuoteMatchesRoute = (
     );
 };
 
+/**
+ * EXTERNAL_PARTNER rows are not the vendor's customer orders: they are
+ * delivery-report records of parcels Pepsa sent to the vendor's rider
+ * (owner direction 2026-12-30). They are excluded from the default order
+ * list/counts and only returned when explicitly requested
+ * (`source=EXTERNAL_PARTNER`, `source=ALL`, or a partnerId filter, which
+ * only delivery-report records carry).
+ */
+export function orderListWhere(tenantId: string, query: OrderListQueryDto) {
+  const and: any[] = [];
+  if (query.search)
+    and.push({
+      OR: [
+        { publicReference: { contains: query.search, mode: 'insensitive' } },
+        { itemDescription: { contains: query.search, mode: 'insensitive' } },
+        { externalReference: { contains: query.search, mode: 'insensitive' } },
+        { partnerName: { contains: query.search, mode: 'insensitive' } },
+      ],
+    });
+  if (query.from || query.to) {
+    const range = {
+      ...(query.from ? { gte: new Date(query.from) } : {}),
+      ...(query.to ? { lt: new Date(query.to) } : {}),
+    };
+    // Business date: occurredAt when recorded, otherwise creation time.
+    and.push({
+      OR: [{ occurredAt: range }, { occurredAt: null, createdAt: range }],
+    });
+  }
+  return {
+    tenantId,
+    ...(query.source && query.source !== 'ALL'
+      ? { source: query.source }
+      : query.source === 'ALL' || query.partnerId
+        ? {}
+        : { source: { not: 'EXTERNAL_PARTNER' } }),
+    ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+    ...(query.status ? { status: query.status } : {}),
+    ...(and.length ? { AND: and } : {}),
+  };
+}
+
+const orderPresentationInclude = {
+  checkout: true,
+  batchItem: { select: { batchId: true } },
+  manifestItems: { select: { id: true } },
+  dispatchItems: {
+    select: {
+      dispatchId: true,
+      dispatch: {
+        select: { id: true, status: true, publicReference: true, mode: true },
+      },
+    },
+  },
+  dispatcher: {
+    select: {
+      id: true,
+      approvedRevision: { select: { firstName: true, lastName: true } },
+    },
+  },
+  externalSettlementLine: {
+    select: {
+      settlementId: true,
+      settlement: { select: { status: true } },
+    },
+  },
+} as const;
+
+/**
+ * Adds presentation fields so no consumer has to guess what a row is:
+ * customer orders stay customer orders; EXTERNAL_PARTNER rows are presented
+ * as a Pepsa-sent delivery report (delivered parcel, partner attribution,
+ * rider, business date/time, amount, settlement state) with no customer.
+ * Legacy fields (source/status/sender/receiver) are left untouched.
+ */
+export function presentOrder(order: any) {
+  if (!order) return order;
+  const { dispatcher, externalSettlementLine, ...rest } = order;
+  const revision = dispatcher?.approvedRevision;
+  const riderName = revision
+    ? `${revision.firstName} ${revision.lastName}`.trim()
+    : null;
+  if (order.source !== 'EXTERNAL_PARTNER')
+    return {
+      ...rest,
+      recordKind: 'CUSTOMER_ORDER',
+      isCustomerOrder: true,
+      riderName,
+      settlementStatus: null,
+      settlementId: null,
+    };
+  const line = externalSettlementLine ?? null;
+  return {
+    ...rest,
+    // Never present a fake customer for a Pepsa-sent parcel.
+    customer: null,
+    customerId: null,
+    recordKind: 'DELIVERY_REPORT',
+    isCustomerOrder: false,
+    presentationStatus: 'DELIVERED',
+    sentBy: 'Pepsa',
+    riderName,
+    settlementStatus: !line
+      ? 'UNSETTLED'
+      : line.settlement?.status === 'COMPLETED'
+        ? 'SETTLED'
+        : 'PENDING_SETTLEMENT',
+    settlementId: line?.settlementId ?? null,
+  };
+}
+
 @Injectable()
 export class OrdersService {
   constructor(
@@ -92,79 +203,41 @@ export class OrdersService {
   ) {}
 
   async list(tenantId: string, query: OrderListQueryDto) {
-    const where: any = {
-      tenantId,
-      ...(query.source ? { source: query.source } : {}),
-      ...(query.partnerId ? { partnerId: query.partnerId } : {}),
-      ...(query.status ? { status: query.status } : {}),
-      ...(query.search
-        ? {
-            OR: [
-              {
-                publicReference: {
-                  contains: query.search,
-                  mode: 'insensitive',
-                },
-              },
-              {
-                itemDescription: {
-                  contains: query.search,
-                  mode: 'insensitive',
-                },
-              },
-              {
-                externalReference: {
-                  contains: query.search,
-                  mode: 'insensitive',
-                },
-              },
-              {
-                partnerName: {
-                  contains: query.search,
-                  mode: 'insensitive',
-                },
-              },
-            ],
-          }
-        : {}),
-    };
+    const where = orderListWhere(tenantId, query);
     const [items, total] = await this.db.$transaction([
       this.db.order.findMany({
         where,
-        include: {
-          checkout: true,
-          batchItem: { select: { batchId: true } },
-          manifestItems: { select: { id: true } },
-          dispatchItems: {
-            select: {
-              dispatchId: true,
-              dispatch: {
-                select: {
-                  id: true,
-                  status: true,
-                  publicReference: true,
-                  mode: true,
-                },
-              },
-            },
-          },
-        },
-        orderBy: { createdAt: 'desc' },
+        include: orderPresentationInclude,
+        // Delivery-report records sort by business date; customer orders by
+        // creation (occurredAt is null for them, so this is a no-op there).
+        orderBy: [
+          { occurredAt: { sort: 'desc', nulls: 'last' } },
+          { createdAt: 'desc' },
+        ],
         skip: (query.page - 1) * query.pageSize,
         take: query.pageSize,
       }),
       this.db.order.count({ where }),
     ]);
-    return { items, total, page: query.page, pageSize: query.pageSize };
+    return {
+      items: items.map(presentOrder),
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+    };
   }
 
   async detail(tenantId: string, id: string) {
     const order = await this.db.order.findFirst({
       where: { id, tenantId },
-      include: { checkout: true, quote: true, customer: true },
+      include: {
+        quote: true,
+        customer: true,
+        ...orderPresentationInclude,
+      },
     });
     if (!order) throw new NotFoundException('Order not found');
-    return order;
+    return presentOrder(order);
   }
 
   private async resolveLocations(input: {

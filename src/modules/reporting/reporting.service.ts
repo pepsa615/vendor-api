@@ -9,6 +9,14 @@ const growth = (current: number, previous: number) =>
       ? 0
       : null
     : Math.round(((current - previous) / previous) * 10_000) / 100;
+const deliveryReportWhere = (tenantId: string, from: Date, to: Date) => ({
+  tenantId,
+  source: 'EXTERNAL_PARTNER' as const,
+  OR: [
+    { occurredAt: { gte: from, lt: to } },
+    { occurredAt: null, createdAt: { gte: from, lt: to } },
+  ],
+});
 const csvCell = (value: unknown) => {
   let text = value == null ? '' : String(value);
   if (/^[=+\-@]/.test(text)) text = `'${text}`;
@@ -49,6 +57,8 @@ export class ReportingService {
       previousDispatches,
       previousOrderCounts,
       previousCompleted,
+      deliveryReport,
+      previousDeliveryReport,
     ] = await Promise.all([
       this.db.dispatch.findMany({
         where: { tenantId, status: { in: [...ACTIVE] } },
@@ -103,8 +113,14 @@ export class ReportingService {
           },
         },
       }),
+      // Customer-order metrics only: EXTERNAL_PARTNER rows are Pepsa-sent
+      // delivery-report records, reported separately below.
       this.db.order.groupBy({
-        where: { tenantId, createdAt: { gte: from, lt: to } },
+        where: {
+          tenantId,
+          source: { not: 'EXTERNAL_PARTNER' },
+          createdAt: { gte: from, lt: to },
+        },
         by: ['source', 'status'],
         _count: { _all: true },
         _sum: { amountMinor: true },
@@ -137,6 +153,7 @@ export class ReportingService {
       this.db.order.groupBy({
         where: {
           tenantId,
+          source: { not: 'EXTERNAL_PARTNER' },
           createdAt: { gte: previousFrom, lt: previousTo },
         },
         by: ['source', 'status'],
@@ -150,6 +167,18 @@ export class ReportingService {
           completedAt: { gte: previousFrom, lt: previousTo },
         },
         _sum: { earningsMinor: true },
+      }),
+      // Delivery report: parcels Pepsa sent to the vendor's rider, counted
+      // on their business date/time (occurredAt), never as customer orders.
+      this.db.order.aggregate({
+        where: deliveryReportWhere(tenantId, from, to),
+        _count: { _all: true },
+        _sum: { amountMinor: true },
+      }),
+      this.db.order.aggregate({
+        where: deliveryReportWhere(tenantId, previousFrom, previousTo),
+        _count: { _all: true },
+        _sum: { amountMinor: true },
       }),
     ]);
     const allValue = periodDispatches.reduce(
@@ -317,6 +346,20 @@ export class ReportingService {
             valueMinor: growth(orderValue, previousOrderValue),
           },
         },
+        deliveryReport: {
+          parcels: deliveryReport._count._all,
+          valueMinor: deliveryReport._sum.amountMinor ?? 0,
+          growth: {
+            parcels: growth(
+              deliveryReport._count._all,
+              previousDeliveryReport._count._all,
+            ),
+            valueMinor: growth(
+              deliveryReport._sum.amountMinor ?? 0,
+              previousDeliveryReport._sum.amountMinor ?? 0,
+            ),
+          },
+        },
         revenue: {
           totalMinor: allValue,
           dispatcherPayMinor: dispatcherPay,
@@ -366,6 +409,7 @@ export class ReportingService {
           0,
         ),
         orders: orderTotal,
+        deliveryReportParcels: deliveryReport._count._all,
         customers: customerCount,
       },
       recentDeliveries: recent.map((d) => ({
@@ -510,14 +554,26 @@ export class ReportingService {
         allowed('orders.read')
           ? this.db.order.findMany({
               where: { tenantId, publicReference: contains },
-              select: { id: true, publicReference: true, status: true },
+              select: {
+                id: true,
+                publicReference: true,
+                status: true,
+                source: true,
+                partnerName: true,
+              },
               take: 5,
             })
           : [],
         allowed('dispatch.read') || allowed('operations.read')
           ? this.db.dispatch.findMany({
               where: { tenantId, publicReference: contains },
-              select: { id: true, publicReference: true, status: true },
+              select: {
+                id: true,
+                publicReference: true,
+                status: true,
+                source: true,
+                partnerName: true,
+              },
               take: 5,
             })
           : [],
@@ -582,11 +638,20 @@ export class ReportingService {
           : [],
       ]);
     return {
-      orders: orders.map((x) => ({
-        label: x.publicReference,
-        detail: x.status,
-        href: `/open-dispatch?search=${encodeURIComponent(x.publicReference)}`,
-      })),
+      orders: orders.map((x) =>
+        x.source === 'EXTERNAL_PARTNER'
+          ? {
+              // Pepsa-sent parcel: delivery report, not a customer order.
+              label: x.publicReference,
+              detail: `Delivery report · sent by Pepsa${x.partnerName ? ` via ${x.partnerName}` : ''}`,
+              href: `/operations?view=delivery-report&search=${encodeURIComponent(x.publicReference)}`,
+            }
+          : {
+              label: x.publicReference,
+              detail: x.status,
+              href: `/open-dispatch?view=customer-orders&search=${encodeURIComponent(x.publicReference)}`,
+            },
+      ),
       dispatches: dispatches.map((x) => ({
         label: x.publicReference,
         detail: x.status,

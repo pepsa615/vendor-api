@@ -45,6 +45,16 @@ describe('ReportingService', () => {
           .mockResolvedValueOnce({ _sum: { earningsMinor: 250 } }),
       },
       order: {
+        aggregate: vi
+          .fn()
+          .mockResolvedValueOnce({
+            _count: { _all: 3 },
+            _sum: { amountMinor: 450_000 },
+          })
+          .mockResolvedValueOnce({
+            _count: { _all: 1 },
+            _sum: { amountMinor: 150_000 },
+          }),
         groupBy: vi
           .fn()
           .mockResolvedValueOnce([
@@ -80,6 +90,18 @@ describe('ReportingService', () => {
     expect(result.overview.dispatch.growth.all).toBe(100);
     expect(result.overview.revenue.growth.earningsMinor).toBe(100);
     expect(result.overview.order.growth.all).toBe(100);
+    // Pepsa-sent parcels are a delivery report, never customer-order metrics.
+    expect(result.overview.order.all).toBe(2);
+    expect(result.overall.orders).toBe(2);
+    expect(result.overview.deliveryReport).toMatchObject({
+      parcels: 3,
+      valueMinor: 450_000,
+    });
+    expect(result.overall.deliveryReportParcels).toBe(3);
+    for (const [query] of (db.order.groupBy as any).mock.calls)
+      expect(query.where.source).toEqual({ not: 'EXTERNAL_PARTNER' });
+    for (const [query] of (db.order.aggregate as any).mock.calls)
+      expect(query.where.source).toBe('EXTERNAL_PARTNER');
     expect(
       dispatchFindMany.mock.calls.every(
         ([query]) => query.where.tenantId === 'tenant-a',
@@ -137,5 +159,47 @@ describe('ReportingService', () => {
     });
     expect(csv).toContain("'=HYPERLINK");
     expect(csv).toContain("'+name");
+  });
+});
+
+describe('ReportingService search presentation', () => {
+  it('routes Pepsa-sent parcels to the delivery report, not customer orders', async () => {
+    const db = {
+      order: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: 'ext-1',
+            publicReference: 'EXT-ABC',
+            status: 'RECORDED',
+            source: 'EXTERNAL_PARTNER',
+            partnerName: 'GIG',
+          },
+          {
+            id: 'o1',
+            publicReference: 'ORD-1',
+            status: 'ACCEPTED',
+            source: 'CUSTOMER_LINK',
+            partnerName: null,
+          },
+        ]),
+      },
+      dispatch: { findMany: vi.fn().mockResolvedValue([]) },
+      manifest: { findMany: vi.fn().mockResolvedValue([]) },
+      customer: { findMany: vi.fn().mockResolvedValue([]) },
+      dispatcher: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const result = await new ReportingService(db as never).search(
+      'tenant-a',
+      ['*'],
+      'EXT',
+    );
+    expect(result.orders[0]).toEqual({
+      label: 'EXT-ABC',
+      detail: 'Delivery report · sent by Pepsa via GIG',
+      href: '/operations?view=delivery-report&search=EXT-ABC',
+    });
+    expect(result.orders[1].href).toBe(
+      '/open-dispatch?view=customer-orders&search=ORD-1',
+    );
   });
 });

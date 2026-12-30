@@ -94,10 +94,19 @@ export class CreateCustomerOrderDto extends CreateVendorOrderDto {
 export class OrderListQueryDto {
   @IsOptional() @IsString() search?: string;
   @IsOptional() @IsString() status?: string;
+  /**
+   * Omitted (default): customer orders only — EXTERNAL_PARTNER delivery-report
+   * records (parcels Pepsa sent to the vendor's rider) are excluded.
+   * `source=EXTERNAL_PARTNER` fetches the delivery report explicitly;
+   * `source=ALL` fetches every source (pre-2026-12-30 default behaviour).
+   */
   @IsOptional()
-  @IsIn(['VENDOR_DIRECT', 'CUSTOMER_LINK', 'EXTERNAL_PARTNER'])
+  @IsIn(['VENDOR_DIRECT', 'CUSTOMER_LINK', 'EXTERNAL_PARTNER', 'ALL'])
   source?: string;
   @IsOptional() @IsString() @MaxLength(120) partnerId?: string;
+  /** Business-date range: occurredAt for delivery-report records, else createdAt. `to` is exclusive. */
+  @IsOptional() @IsDateString() from?: string;
+  @IsOptional() @IsDateString() to?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page = 1;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }
