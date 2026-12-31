@@ -17,6 +17,45 @@ const deliveryReportWhere = (tenantId: string, from: Date, to: Date) => ({
     { occurredAt: null, createdAt: { gte: from, lt: to } },
   ],
 });
+const settledWhere = (tenantId: string, from: Date, to: Date) => ({
+  ...deliveryReportWhere(tenantId, from, to),
+  externalSettlementLine: { settlement: { status: 'COMPLETED' as const } },
+});
+const unsettledWhere = (tenantId: string, from: Date, to: Date) => ({
+  tenantId,
+  source: 'EXTERNAL_PARTNER' as const,
+  AND: [
+    {
+      OR: [
+        { occurredAt: { gte: from, lt: to } },
+        { occurredAt: null, createdAt: { gte: from, lt: to } },
+      ],
+    },
+    {
+      OR: [
+        { externalSettlementLine: null },
+        {
+          externalSettlementLine: {
+            settlement: { status: { in: ['PENDING', 'FAILED'] as never[] } },
+          },
+        },
+      ],
+    },
+  ],
+});
+/** Settlement entries are dated by business date (occurredAt) when known. */
+const entryDateWhere = (from: Date, to: Date) => ({
+  OR: [
+    { occurredAt: { gte: from, lt: to } },
+    { occurredAt: null, createdAt: { gte: from, lt: to } },
+  ],
+});
+const parcelAggregate = (row: any) => ({
+  parcels: row?._count?._all ?? 0,
+  valueMinor: row?._sum?.amountMinor ?? 0,
+  distanceMetres: row?._sum?.distanceMetres ?? 0,
+  distanceKnownCount: row?._count?.distanceMetres ?? 0,
+});
 const csvCell = (value: unknown) => {
   let text = value == null ? '' : String(value);
   if (/^[=+\-@]/.test(text)) text = `'${text}`;
@@ -59,6 +98,9 @@ export class ReportingService {
       previousCompleted,
       deliveryReport,
       previousDeliveryReport,
+      deliverySettled,
+      deliveryUnsettled,
+      deliveryTrendRows,
     ] = await Promise.all([
       this.db.dispatch.findMany({
         where: { tenantId, status: { in: [...ACTIVE] } },
@@ -74,7 +116,7 @@ export class ReportingService {
         where: {
           tenantId,
           status: 'COMPLETED',
-          completedAt: { gte: from, lt: to },
+          ...entryDateWhere(from, to),
         },
         _sum: { earningsMinor: true },
       }),
@@ -164,7 +206,7 @@ export class ReportingService {
         where: {
           tenantId,
           status: 'COMPLETED',
-          completedAt: { gte: previousFrom, lt: previousTo },
+          ...entryDateWhere(previousFrom, previousTo),
         },
         _sum: { earningsMinor: true },
       }),
@@ -172,13 +214,27 @@ export class ReportingService {
       // on their business date/time (occurredAt), never as customer orders.
       this.db.order.aggregate({
         where: deliveryReportWhere(tenantId, from, to),
-        _count: { _all: true },
-        _sum: { amountMinor: true },
+        _count: { _all: true, distanceMetres: true },
+        _sum: { amountMinor: true, distanceMetres: true },
       }),
       this.db.order.aggregate({
         where: deliveryReportWhere(tenantId, previousFrom, previousTo),
-        _count: { _all: true },
-        _sum: { amountMinor: true },
+        _count: { _all: true, distanceMetres: true },
+        _sum: { amountMinor: true, distanceMetres: true },
+      }),
+      this.db.order.aggregate({
+        where: settledWhere(tenantId, from, to),
+        _count: { _all: true, distanceMetres: true },
+        _sum: { amountMinor: true, distanceMetres: true },
+      }),
+      this.db.order.aggregate({
+        where: unsettledWhere(tenantId, from, to),
+        _count: { _all: true, distanceMetres: true },
+        _sum: { amountMinor: true, distanceMetres: true },
+      }),
+      this.db.order.findMany({
+        where: deliveryReportWhere(tenantId, from, to),
+        select: { occurredAt: true, createdAt: true, amountMinor: true },
       }),
     ]);
     const allValue = periodDispatches.reduce(
@@ -282,6 +338,10 @@ export class ReportingService {
               }),
         dispatches: rows.length,
         orders: rows.reduce((sum, d) => sum + d.items.length, 0),
+        deliveryParcels: deliveryTrendRows.filter((row) => {
+          const at = row.occurredAt ?? row.createdAt;
+          return at >= cursor && at < next;
+        }).length,
         revenueMinor: rows.reduce(
           (sum, d) =>
             sum +
@@ -347,8 +407,9 @@ export class ReportingService {
           },
         },
         deliveryReport: {
-          parcels: deliveryReport._count._all,
-          valueMinor: deliveryReport._sum.amountMinor ?? 0,
+          ...parcelAggregate(deliveryReport),
+          settled: parcelAggregate(deliverySettled),
+          unsettled: parcelAggregate(deliveryUnsettled),
           growth: {
             parcels: growth(
               deliveryReport._count._all,
@@ -430,25 +491,48 @@ export class ReportingService {
       status: { in: ['COMPLETED', 'CANCELLED'] as any[] },
       createdAt: { gte: from, lt: to },
     };
-    const [items, total] = await this.db.$transaction([
-      this.db.dispatch.findMany({
-        where,
-        include: {
-          dispatcher: { include: { approvedRevision: true } },
-          items: { include: { order: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-        skip: (query.page - 1) * query.pageSize,
-        take: query.pageSize,
-      }),
-      this.db.dispatch.count({ where }),
-    ]);
+    const [items, total, external, externalSettled, externalUnsettled] =
+      await Promise.all([
+        this.db.dispatch.findMany({
+          where,
+          include: {
+            dispatcher: { include: { approvedRevision: true } },
+            items: { include: { order: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+          skip: (query.page - 1) * query.pageSize,
+          take: query.pageSize,
+        }),
+        this.db.dispatch.count({ where }),
+        // Pepsa-sent parcels by business date, reported separately —
+        // never counted as dispatches.
+        this.db.order.aggregate({
+          where: deliveryReportWhere(tenantId, from, to),
+          _count: { _all: true, distanceMetres: true },
+          _sum: { amountMinor: true, distanceMetres: true },
+        }),
+        this.db.order.aggregate({
+          where: settledWhere(tenantId, from, to),
+          _count: { _all: true, distanceMetres: true },
+          _sum: { amountMinor: true, distanceMetres: true },
+        }),
+        this.db.order.aggregate({
+          where: unsettledWhere(tenantId, from, to),
+          _count: { _all: true, distanceMetres: true },
+          _sum: { amountMinor: true, distanceMetres: true },
+        }),
+      ]);
     return {
       items,
       total,
       page: query.page,
       pageSize: query.pageSize,
       range: { from, to },
+      externalParcels: {
+        ...parcelAggregate(external),
+        settled: parcelAggregate(externalSettled),
+        unsettled: parcelAggregate(externalUnsettled),
+      },
     };
   }
 
@@ -456,18 +540,36 @@ export class ReportingService {
     const { from, to } = this.range(query);
     const where = {
       tenantId,
-      createdAt: { gte: from, lt: to },
+      ...entryDateWhere(from, to),
       ...(query.partnerId ? { partnerId: query.partnerId } : {}),
       ...(query.source ? { source: query.source as never } : {}),
     };
-    const [items, total] = await this.db.$transaction([
+    const [items, total, totals, unsettledExternal] = await Promise.all([
       this.db.vendorSettlementEntry.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [
+          { occurredAt: { sort: 'desc' as const, nulls: 'last' as const } },
+          { createdAt: 'desc' as const },
+        ],
         skip: (query.page - 1) * query.pageSize,
         take: query.pageSize,
       }),
       this.db.vendorSettlementEntry.count({ where }),
+      this.db.vendorSettlementEntry.aggregate({
+        where,
+        _count: { _all: true },
+        _sum: { totalAmountMinor: true, earningsMinor: true },
+      }),
+      // Unsettled Pepsa-sent value has no ledger entry yet; surface it
+      // from the orders themselves, dated by occurredAt.
+      this.db.order.aggregate({
+        where: {
+          ...unsettledWhere(tenantId, from, to),
+          ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+        },
+        _count: { _all: true, distanceMetres: true },
+        _sum: { amountMinor: true, distanceMetres: true },
+      }),
     ]);
     return {
       items,
@@ -475,6 +577,12 @@ export class ReportingService {
       page: query.page,
       pageSize: query.pageSize,
       range: { from, to },
+      totals: {
+        entries: totals._count._all,
+        totalAmountMinor: totals._sum.totalAmountMinor ?? 0,
+        earningsMinor: totals._sum.earningsMinor ?? 0,
+      },
+      unsettledExternal: parcelAggregate(unsettledExternal),
     };
   }
 
@@ -483,6 +591,11 @@ export class ReportingService {
       ...query,
       page: 1,
       pageSize: 100,
+    });
+    const externalOrders = await this.db.order.findMany({
+      where: deliveryReportWhere(tenantId, result.range.from, result.range.to),
+      orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
+      take: 100,
     });
     const rows = result.items.map((d) => [
       d.publicReference,
@@ -493,6 +606,16 @@ export class ReportingService {
       d.items.reduce((s, i) => s + (i.order.amountMinor ?? 0), 0),
       d.currency,
     ]);
+    for (const order of externalOrders)
+      rows.push([
+        order.publicReference,
+        'DELIVERED_EXTERNAL_PARCEL',
+        (order.occurredAt ?? order.createdAt).toISOString(),
+        (order.occurredAt ?? order.createdAt).toISOString(),
+        1,
+        order.amountMinor ?? 0,
+        order.currency,
+      ]);
     return this.csv(
       [
         'Dispatch reference',

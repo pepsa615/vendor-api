@@ -48,13 +48,22 @@ describe('ReportingService', () => {
         aggregate: vi
           .fn()
           .mockResolvedValueOnce({
-            _count: { _all: 3 },
-            _sum: { amountMinor: 450_000 },
+            _count: { _all: 3, distanceMetres: 2 },
+            _sum: { amountMinor: 450_000, distanceMetres: 25_000 },
           })
           .mockResolvedValueOnce({
-            _count: { _all: 1 },
-            _sum: { amountMinor: 150_000 },
+            _count: { _all: 1, distanceMetres: 0 },
+            _sum: { amountMinor: 150_000, distanceMetres: null },
+          })
+          .mockResolvedValueOnce({
+            _count: { _all: 1, distanceMetres: 1 },
+            _sum: { amountMinor: 150_000, distanceMetres: 12_500 },
+          })
+          .mockResolvedValueOnce({
+            _count: { _all: 2, distanceMetres: 1 },
+            _sum: { amountMinor: 300_000, distanceMetres: 12_500 },
           }),
+        findMany: vi.fn().mockResolvedValue([]),
         groupBy: vi
           .fn()
           .mockResolvedValueOnce([
@@ -96,6 +105,9 @@ describe('ReportingService', () => {
     expect(result.overview.deliveryReport).toMatchObject({
       parcels: 3,
       valueMinor: 450_000,
+      distanceMetres: 25_000,
+      settled: { parcels: 1, valueMinor: 150_000 },
+      unsettled: { parcels: 2, valueMinor: 300_000 },
     });
     expect(result.overall.deliveryReportParcels).toBe(3);
     for (const [query] of (db.order.groupBy as any).mock.calls)
@@ -134,7 +146,17 @@ describe('ReportingService', () => {
       $transaction: vi.fn(async (queries: Promise<unknown>[]) =>
         Promise.all(queries),
       ),
+      order: {
+        aggregate: vi.fn().mockResolvedValue({
+          _count: { _all: 0, distanceMetres: 0 },
+          _sum: { amountMinor: null, distanceMetres: null },
+        }),
+      },
       vendorSettlementEntry: {
+        aggregate: vi.fn().mockResolvedValue({
+          _count: { _all: 1 },
+          _sum: { totalAmountMinor: 100, earningsMinor: 100 },
+        }),
         findMany: vi.fn().mockResolvedValue([
           {
             sourceReference: '=HYPERLINK("bad")',
@@ -201,5 +223,91 @@ describe('ReportingService search presentation', () => {
     expect(result.orders[1].href).toBe(
       '/open-dispatch?view=customer-orders&search=ORD-1',
     );
+  });
+});
+
+describe('ReportingService analytics dating (Prince points)', () => {
+  it('settlements report filters by occurredAt and surfaces unsettled external value', async () => {
+    const entryFindMany = vi.fn().mockResolvedValue([]);
+    const db = {
+      vendorSettlementEntry: {
+        findMany: entryFindMany,
+        count: vi.fn().mockResolvedValue(0),
+        aggregate: vi.fn().mockResolvedValue({
+          _count: { _all: 0 },
+          _sum: { totalAmountMinor: null, earningsMinor: null },
+        }),
+      },
+      order: {
+        aggregate: vi.fn().mockResolvedValue({
+          _count: { _all: 31, distanceMetres: 0 },
+          _sum: { amountMinor: 1_705_000, distanceMetres: null },
+        }),
+      },
+    };
+    const result = await new ReportingService(db as never).settlements(
+      'tenant',
+      {
+        from: '2026-09-01',
+        to: '2026-10-01',
+        page: 1,
+        pageSize: 20,
+      },
+    );
+    const where = entryFindMany.mock.calls[0][0].where;
+    expect(where.OR).toEqual([
+      {
+        occurredAt: { gte: new Date('2026-09-01'), lt: new Date('2026-10-01') },
+      },
+      {
+        occurredAt: null,
+        createdAt: { gte: new Date('2026-09-01'), lt: new Date('2026-10-01') },
+      },
+    ]);
+    expect(result.unsettledExternal).toMatchObject({
+      parcels: 31,
+      valueMinor: 1_705_000,
+    });
+  });
+
+  it('operations report carries external parcels separately from dispatches', async () => {
+    const db = {
+      dispatch: {
+        findMany: vi.fn().mockResolvedValue([]),
+        count: vi.fn().mockResolvedValue(0),
+      },
+      order: {
+        aggregate: vi
+          .fn()
+          .mockResolvedValueOnce({
+            _count: { _all: 2, distanceMetres: 2 },
+            _sum: { amountMinor: 110_000, distanceMetres: 25_000 },
+          })
+          .mockResolvedValueOnce({
+            _count: { _all: 0, distanceMetres: 0 },
+            _sum: { amountMinor: null, distanceMetres: null },
+          })
+          .mockResolvedValueOnce({
+            _count: { _all: 2, distanceMetres: 2 },
+            _sum: { amountMinor: 110_000, distanceMetres: 25_000 },
+          }),
+      },
+    };
+    const result = await new ReportingService(db as never).operations(
+      'tenant',
+      {
+        from: '2026-09-01',
+        to: '2026-10-01',
+        page: 1,
+        pageSize: 20,
+      },
+    );
+    expect(result.total).toBe(0);
+    expect(result.externalParcels).toMatchObject({
+      parcels: 2,
+      valueMinor: 110_000,
+      distanceMetres: 25_000,
+      unsettled: { parcels: 2, valueMinor: 110_000 },
+    });
   });
 });

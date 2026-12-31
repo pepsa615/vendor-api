@@ -16,6 +16,8 @@ export interface AdminActor {
   requestId?: string;
   mfaVerified: boolean;
   approvalId?: string;
+  /** Signed super-admin dual-control bypass; only the exact claim counts. */
+  dualControlBypass?: 'admin.super';
   vendorIds?: string[];
 }
 @Injectable()
@@ -82,6 +84,8 @@ export class AdminReviewGuard implements CanActivate {
       mfaVerified: payload.mfaVerified === true,
       approvalId:
         typeof payload.approvalId === 'string' ? payload.approvalId : undefined,
+      dualControlBypass:
+        payload.dualControlBypass === 'admin.super' ? 'admin.super' : undefined,
       vendorIds:
         payload.resourceScopes &&
         typeof payload.resourceScopes === 'object' &&

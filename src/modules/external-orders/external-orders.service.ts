@@ -40,6 +40,23 @@ export const MAX_AMOUNT_PER_ORDER_MINOR = 100_000_000; // ₦1,000,000
 export const MAX_EXTERNAL_TOTAL_MINOR = 2_000_000_000; // ₦20,000,000
 /** Clock-skew allowance for the occurredAt future check. */
 export const OCCURRED_AT_FUTURE_SKEW_MS = 5 * 60_000;
+/** Optional distance per external order, capped at 2,000 km. */
+export const MAX_DISTANCE_METRES_PER_ORDER = 2_000_000;
+
+export function parseDistanceMetresPerOrder(body: Body): number | null {
+  const raw = body.distanceMetresPerOrder;
+  if (raw === undefined || raw === null || raw === '') return null;
+  const value = typeof raw === 'number' ? raw : Number(raw);
+  if (
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_DISTANCE_METRES_PER_ORDER
+  )
+    throw new BadRequestException(
+      `distanceMetresPerOrder must be an integer between 0 and ${MAX_DISTANCE_METRES_PER_ORDER}`,
+    );
+  return value;
+}
 
 /**
  * Business date/time of the external deliveries in a batch. Admin picks it
@@ -133,6 +150,12 @@ function serializeBatch(batch: any) {
     claimedUnsettledAmountMinor:
       claimedUnsettledCount * batch.amountPerOrderMinor,
     unsettledAmountMinor: batch.totalAmountMinor - batch.settledAmountMinor,
+    distanceMetresPerOrder: batch.distanceMetresPerOrder ?? null,
+    totalDistanceMetres:
+      batch.distanceMetresPerOrder === null ||
+      batch.distanceMetresPerOrder === undefined
+        ? null
+        : batch.distanceMetresPerOrder * batch.count,
   };
 }
 
@@ -226,6 +249,7 @@ export class ExternalOrdersService {
         'amountPerOrderMinor must be a positive integer within the per-order cap',
       );
     const { occurredAt, explicit: occurredAtExplicit } = parseOccurredAt(body);
+    const distanceMetresPerOrder = parseDistanceMetresPerOrder(body);
     const totalAmountMinor = count * amountPerOrderMinor;
     if (totalAmountMinor > MAX_EXTERNAL_TOTAL_MINOR)
       throw new BadRequestException(
@@ -271,6 +295,7 @@ export class ExternalOrdersService {
         existing.amountPerOrderMinor !== amountPerOrderMinor ||
         (existing.externalReferencePrefix ?? undefined) !== prefix ||
         (existing.note ?? undefined) !== note ||
+        (existing.distanceMetresPerOrder ?? null) !== distanceMetresPerOrder ||
         (occurredAtExplicit &&
           new Date(existing.occurredAt ?? existing.createdAt).getTime() !==
             occurredAt.getTime())
@@ -354,6 +379,7 @@ export class ExternalOrdersService {
             currency: 'NGN',
             status: 'GENERATED',
             externalReferencePrefix: prefix,
+            distanceMetresPerOrder,
             occurredAt,
             note,
             reason,
@@ -397,6 +423,7 @@ export class ExternalOrdersService {
             dispatcherId,
             riderUserId: dispatcher.riderUserId,
             revenueSharePct: revenueSharePct.toFixed(2),
+            distanceMetres: distanceMetresPerOrder,
             occurredAt,
             createdById: actorId,
           })),
@@ -417,6 +444,7 @@ export class ExternalOrdersService {
               amountPerOrderMinor,
               totalAmountMinor,
               occurredAt: occurredAt.toISOString(),
+              distanceMetresPerOrder,
               reason,
             },
           },
@@ -726,6 +754,7 @@ export class ExternalOrdersService {
     idempotencyKey: string,
     body: Body,
     requestId?: string,
+    evidence?: { dualControlBypass?: 'admin.super' },
   ) {
     const vendorId = requireUuid(str(body, 'vendorId', 'tenantId'), 'vendorId');
     const partnerId = str(body, 'partnerId');
@@ -800,7 +829,12 @@ export class ExternalOrdersService {
         return { ...existing, replayed: true };
       // Same admin idempotency key after an unknown/failed attempt: reconcile
       // the SAME settlement (same Pay key), never claim a second set.
-      return this.attemptSettlementCredit(existing.id, actorId, requestId);
+      return this.attemptSettlementCredit(
+        existing.id,
+        actorId,
+        requestId,
+        evidence,
+      );
     }
 
     const vendor = await this.db.vendor.findUnique({
@@ -939,6 +973,12 @@ export class ExternalOrdersService {
                 totalAmountMinor,
                 fundingReference,
                 approvalReference: approvalReference ?? null,
+                ...(evidence?.dualControlBypass
+                  ? {
+                      dualControlBypass: evidence.dualControlBypass,
+                      bypassBasis: 'admin.super',
+                    }
+                  : {}),
                 reason,
               },
             },
@@ -956,7 +996,12 @@ export class ExternalOrdersService {
           await assertSettlementReplayMatches(replay);
           if (replay.status === 'COMPLETED')
             return { ...replay, replayed: true };
-          return this.attemptSettlementCredit(replay.id, actorId, requestId);
+          return this.attemptSettlementCredit(
+            replay.id,
+            actorId,
+            requestId,
+            evidence,
+          );
         }
         throw new ConflictException(
           'One or more orders were already claimed by another settlement',
@@ -964,13 +1009,19 @@ export class ExternalOrdersService {
       }
       throw error;
     }
-    return this.attemptSettlementCredit(claimed.id, actorId, requestId);
+    return this.attemptSettlementCredit(
+      claimed.id,
+      actorId,
+      requestId,
+      evidence,
+    );
   }
 
   async retrySettlement(
     actorId: string,
     settlementId: string,
     requestId?: string,
+    evidence?: { dualControlBypass?: 'admin.super' },
   ) {
     requireUuid(settlementId, 'settlementId');
     const settlement = await this.db.externalSettlement.findUnique({
@@ -979,14 +1030,26 @@ export class ExternalOrdersService {
     if (!settlement) throw new NotFoundException('Settlement not found');
     if (settlement.status === 'COMPLETED')
       return { ...settlement, replayed: true };
-    return this.attemptSettlementCredit(settlementId, actorId, requestId);
+    return this.attemptSettlementCredit(
+      settlementId,
+      actorId,
+      requestId,
+      evidence,
+    );
   }
 
   private async attemptSettlementCredit(
     settlementId: string,
     actorId: string,
     requestId?: string,
+    evidence?: { dualControlBypass?: 'admin.super' },
   ) {
+    const bypassAudit = evidence?.dualControlBypass
+      ? {
+          dualControlBypass: evidence.dualControlBypass,
+          bypassBasis: 'admin.super',
+        }
+      : {};
     const settlement = await this.db.externalSettlement.findUnique({
       where: { id: settlementId },
     });
@@ -1063,7 +1126,7 @@ export class ExternalOrdersService {
           'admin.external_settlement.outcome_unknown',
           settlementId,
           requestId,
-          { message },
+          { message, ...bypassAudit },
         );
         const current = await this.db.externalSettlement.findUnique({
           where: { id: settlementId },
@@ -1081,7 +1144,7 @@ export class ExternalOrdersService {
         'admin.external_settlement.failed',
         settlementId,
         requestId,
-        { message, status },
+        { message, status, ...bypassAudit },
       );
       const current = await this.db.externalSettlement.findUnique({
         where: { id: settlementId },
@@ -1229,6 +1292,7 @@ export class ExternalOrdersService {
               totalAmountMinor: settlement.totalAmountMinor,
               fundingReference: settlement.fundingReference,
               paymentReference,
+              ...bypassAudit,
             },
           },
         });
@@ -1306,6 +1370,7 @@ export class ExternalOrdersService {
         where,
         select: {
           amountMinor: true,
+          distanceMetres: true,
           revenueSharePct: true,
           paymentStatus: true,
           externalSettlementLine: {
@@ -1324,6 +1389,8 @@ export class ExternalOrdersService {
       pendingSettlementEarningsMinor: 0,
       unsettledOrderCount: 0,
       unsettledEarningsMinor: 0,
+      distanceMetres: 0,
+      distanceKnownCount: 0,
     };
     for (const row of allRows as any[]) {
       const earnings = riderEarningsMinor(
@@ -1331,6 +1398,10 @@ export class ExternalOrdersService {
         row.revenueSharePct,
       );
       totals.totalAmountMinor += row.amountMinor ?? 0;
+      if (row.distanceMetres !== null && row.distanceMetres !== undefined) {
+        totals.distanceMetres += row.distanceMetres;
+        totals.distanceKnownCount += 1;
+      }
       totals.earningsMinor += earnings;
       const lineStatus = row.externalSettlementLine?.settlement?.status;
       if (lineStatus === 'COMPLETED') {

@@ -956,6 +956,7 @@ model ExternalOrderBatch {
   settledCount            Int                      @default(0)
   settledAmountMinor      Int                      @default(0)
   externalReferencePrefix String?
+  distanceMetresPerOrder  Int?
   occurredAt              DateTime?
   note                    String?
   reason                  String

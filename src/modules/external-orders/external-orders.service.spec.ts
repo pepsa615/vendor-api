@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { PaymentOutcomeUnknownError } from '../../integrations/payment/payment.service.js';
 import {
   ExternalOrdersService,
+  parseDistanceMetresPerOrder,
   parseOccurredAt,
+  riderEarningsMinor,
 } from './external-orders.service.js';
 
 const VENDOR = '11111111-1111-4111-8111-111111111111';
@@ -900,5 +902,74 @@ describe('ExternalOrdersService', () => {
     ).rejects.toThrow('Idempotency key conflict');
     expect(state.settlements).toHaveLength(1);
     expect(state.batches[0].settledCount).toBe(4);
+  });
+
+  it('stores optional distance per order on batch+orders, validates cap, replay matches', async () => {
+    expect(parseDistanceMetresPerOrder({})).toBeNull();
+    expect(parseDistanceMetresPerOrder({ distanceMetresPerOrder: 0 })).toBe(0);
+    expect(
+      parseDistanceMetresPerOrder({ distanceMetresPerOrder: 2_000_000 }),
+    ).toBe(2_000_000);
+    for (const bad of [-1, 2_000_001, 1.5, 'x'])
+      expect(() =>
+        parseDistanceMetresPerOrder({ distanceMetresPerOrder: bad }),
+      ).toThrow('distanceMetresPerOrder');
+    const { service, state } = setup();
+    const batch: any = await service.generate('admin-1', 'gen-dist', {
+      ...generateBody,
+      count: 3,
+      distanceMetresPerOrder: 12_500,
+    });
+    expect(batch.distanceMetresPerOrder).toBe(12_500);
+    expect(batch.totalDistanceMetres).toBe(37_500);
+    expect(state.orders.every((o: any) => o.distanceMetres === 12_500)).toBe(
+      true,
+    );
+    expect(state.audits.at(-1).metadata.distanceMetresPerOrder).toBe(12_500);
+    await expect(
+      service.generate('admin-1', 'gen-dist', {
+        ...generateBody,
+        count: 3,
+        distanceMetresPerOrder: 9_000,
+      }),
+    ).rejects.toThrow('Idempotency key conflict');
+    const noDist: any = await service.generate('admin-1', 'gen-nodist', {
+      ...generateBody,
+      count: 1,
+    });
+    expect(noDist.distanceMetresPerOrder).toBeNull();
+    expect(noDist.totalDistanceMetres).toBeNull();
+    const earnings: any = await service.riderExternalEarnings(
+      new URLSearchParams({ riderUserId: RIDER }),
+    );
+    expect(earnings.totals.distanceMetres).toBe(37_500);
+    expect(earnings.totals.distanceKnownCount).toBe(3);
+  });
+
+  it('rider amount is read-only: share snapshot at generation, earnings derived, no edit path', async () => {
+    const { service, state } = setup();
+    await service.generate('admin-1', 'gen-ro', { ...generateBody, count: 2 });
+    // No mutation surface for existing external orders/amounts.
+    for (const name of [
+      'updateOrder',
+      'editOrder',
+      'updateBatch',
+      'editBatch',
+      'updateAmount',
+    ])
+      expect((service as any)[name]).toBeUndefined();
+    expect(state.orders[0].revenueSharePct).toBe('80.00');
+    expect(
+      riderEarningsMinor(
+        state.orders[0].amountMinor,
+        state.orders[0].revenueSharePct,
+      ),
+    ).toBe(8_000);
+    // Changing dispatcher share afterwards does not rewrite the snapshot.
+    state.dispatcher.approvedRevision.revenueSharePct = '50.00';
+    const earnings: any = await service.riderExternalEarnings(
+      new URLSearchParams({ riderUserId: RIDER }),
+    );
+    expect(earnings.totals.earningsMinor).toBe(16_000);
   });
 });

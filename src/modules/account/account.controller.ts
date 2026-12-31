@@ -50,8 +50,9 @@ export class AccountController {
   }
   @Get('settlements') @RequirePermission('settlement.read') entries(
     @Req() r: ActorRequest,
+    @Query() q: { from?: string; to?: string; partnerId?: string },
   ) {
-    return this.account.entries(r.actor.tenantId);
+    return this.account.entries(r.actor.tenantId, q);
   }
   @Get('withdrawals') @RequirePermission('settlement.read') withdrawals(
     @Req() r: ActorRequest,

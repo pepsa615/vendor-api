@@ -100,11 +100,47 @@ export class AccountService {
       provisioning: vendor.paymentProvisioning,
     };
   }
-  entries(tenantId: string) {
+  entries(
+    tenantId: string,
+    query: { from?: string; to?: string; partnerId?: string } = {},
+  ) {
+    const from = query.from ? new Date(query.from) : undefined;
+    // Date-only `to` is inclusive in the UI; treat it as end of that day.
+    const to = query.to
+      ? new Date(
+          /^\d{4}-\d{2}-\d{2}$/.test(query.to)
+            ? `${query.to}T23:59:59.999Z`
+            : query.to,
+        )
+      : undefined;
+    if (
+      (from && Number.isNaN(from.getTime())) ||
+      (to && Number.isNaN(to.getTime())) ||
+      (from && to && from > to)
+    )
+      throw new BadRequestException('Invalid settlement date range');
+    const range = {
+      ...(from ? { gte: from } : {}),
+      ...(to ? { lte: to } : {}),
+    };
     return this.db.vendorSettlementEntry.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
+      where: {
+        tenantId,
+        ...(query.partnerId ? { partnerId: query.partnerId } : {}),
+        ...(from || to
+          ? {
+              OR: [
+                { occurredAt: range },
+                { occurredAt: null, createdAt: range },
+              ],
+            }
+          : {}),
+      },
+      orderBy: [
+        { occurredAt: { sort: 'desc', nulls: 'last' } },
+        { createdAt: 'desc' },
+      ],
+      take: 500,
     });
   }
   withdrawals(tenantId: string) {

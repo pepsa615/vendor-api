@@ -26,6 +26,51 @@ import { ExternalOrdersService } from '../external-orders/external-orders.servic
 
 type AdminRequest = Request & { adminActor: AdminActor };
 
+/** Only these critical operations may use the signed super-admin bypass. */
+export const DUAL_CONTROL_BYPASS_OPERATIONS: ReadonlySet<string> = new Set([
+  'external-settlement-create',
+  'external-settlement-retry',
+]);
+
+/**
+ * Critical-operation evidence: recent MFA plus either an approved
+ * dual-control request or the signed admin.super bypass claim, the latter
+ * only for allowlisted external-settlement operations. A bypass flag in
+ * the unsigned request body never counts.
+ */
+export function assertCriticalEvidence(
+  actor: AdminActor,
+  operation: string,
+  body: Record<string, unknown>,
+): { approvalReference: string; dualControlBypass?: 'admin.super' } {
+  if (!actor.mfaVerified)
+    throw new ForbiddenException('Recent MFA evidence is required');
+  const bypass = actor.dualControlBypass === 'admin.super';
+  if (body.dualControlBypass !== undefined && !bypass)
+    throw new ForbiddenException(
+      'Dual-control bypass must come from signed actor evidence',
+    );
+  if (bypass && !DUAL_CONTROL_BYPASS_OPERATIONS.has(operation))
+    throw new ForbiddenException(
+      'Super-admin dual-control bypass is not permitted for this operation',
+    );
+  if (!actor.approvalId && !bypass)
+    throw new ForbiddenException('Approved dual-control evidence is required');
+  const approvalReference =
+    actor.approvalId ?? `super-admin-bypass:${actor.actorId}`;
+  if (body.approvalReference && body.approvalReference !== approvalReference)
+    throw new ForbiddenException(
+      'Approval reference does not match actor evidence',
+    );
+  body.approvalReference = approvalReference;
+  return {
+    approvalReference,
+    ...(bypass && !actor.approvalId
+      ? { dualControlBypass: 'admin.super' as const }
+      : {}),
+  };
+}
+
 const operations = [
   ['overview-read', 'GET', 'vendor.dashboard.read', 'low'],
   ['vendors-list', 'GET', 'vendor.businesses.read', 'medium'],
@@ -291,22 +336,10 @@ export class VendorAdminController {
     const capability = operations.find(
       ([key, method]) => key === operation && method === 'POST',
     );
-    if (capability?.[3] === 'critical') {
-      if (!request.adminActor.mfaVerified)
-        throw new ForbiddenException('Recent MFA evidence is required');
-      if (!request.adminActor.approvalId)
-        throw new ForbiddenException(
-          'Approved dual-control evidence is required',
-        );
-      if (
-        body.approvalReference &&
-        body.approvalReference !== request.adminActor.approvalId
-      )
-        throw new ForbiddenException(
-          'Approval reference does not match actor evidence',
-        );
-      body.approvalReference = request.adminActor.approvalId;
-    }
+    const evidence =
+      capability?.[3] === 'critical'
+        ? assertCriticalEvidence(request.adminActor, operation, body)
+        : undefined;
     // External-order mutations carry their own idempotency keys on the
     // batch/settlement rows so a replay after an unknown settlement
     // outcome reconciles the same settlement instead of returning a
@@ -324,12 +357,14 @@ export class VendorAdminController {
         idempotencyKey,
         body,
         request.adminActor.requestId,
+        evidence,
       );
     if (operation === 'external-settlement-retry')
       return this.externalOrders.retrySettlement(
         request.adminActor.actorId,
         String(body.settlementId ?? body.id ?? ''),
         request.adminActor.requestId,
+        evidence,
       );
     return this.service.idempotentMutation(
       request.adminActor.actorId,
